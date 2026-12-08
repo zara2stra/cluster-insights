@@ -1,0 +1,2011 @@
+#!/usr/bin/python3
+"""Insights agent. Python 3.6+, standard library only.
+
+Samples the same kernel counters sar, mpstat and iostat read
+(/proc/stat, /proc/meminfo, /proc/loadavg, /proc/diskstats, /proc/net/dev)
+once a minute, keeps them on local disk, and pushes the batch to Insights.
+"""
+
+from __future__ import print_function
+
+import fcntl
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+VERSION = "0.2.4"
+STATE_DIR = "/var/lib/insights-agent"
+CONFIG_PATH = os.environ.get("INSIGHTS_AGENT_CONFIG", "/etc/insights-agent/config.json")
+SPOOL_PATH = os.path.join(STATE_DIR, "spool.jsonl")
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+LOCK_PATH = os.path.join(STATE_DIR, "agent.lock")
+
+PACKAGES = [
+    "qemu-kvm",
+    "qemu-img",
+    "libvirt-daemon",
+    "libvirt-client",
+    "libvirt-libs",
+    "openvswitch",
+    "openvswitch-kmod",
+    "dpdk",
+    "edk2-ovmf",
+    "seabios",
+    "systemd",
+]
+
+DEFAULTS = {
+    "server_url": "",
+    "ingest_token": "",
+    "environment": "",
+    "environment_kind": "linux",
+    "environment_description": "",
+    "interval_seconds": 60,
+    "push_interval_seconds": 1800,
+    "include_virtual_nics": False,
+    "extra_packages": [],
+    "max_spool_samples": 720,
+}
+
+stop_requested = False
+
+
+def log(msg):
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    sys.stdout.write("%s %s\n" % (now, msg))
+    sys.stdout.flush()
+
+
+def handle_stop(signum, _frame):
+    global stop_requested
+    stop_requested = True
+    log("stopping on signal %s" % signum)
+
+
+def sleep_for(seconds):
+    end = time.time() + seconds
+    while not stop_requested and time.time() < end:
+        time.sleep(min(1.0, end - time.time()))
+
+
+def ensure_dirs():
+    os.makedirs(STATE_DIR, exist_ok=True)
+
+
+def load_config(required):
+    cfg = dict(DEFAULTS)
+    if not os.path.exists(CONFIG_PATH):
+        if required:
+            raise SystemExit("missing config %s" % CONFIG_PATH)
+        return cfg
+    with open(CONFIG_PATH) as fh:
+        loaded = json.load(fh)
+    if isinstance(loaded, dict):
+        cfg.update(loaded)
+    try:
+        interval = int(cfg.get("interval_seconds") or 60)
+    except (TypeError, ValueError):
+        interval = 60
+    # A floor so a bad config cannot sample the host in a tight loop.
+    cfg["interval_seconds"] = 10 if interval < 10 else interval
+    try:
+        push_iv = int(cfg.get("push_interval_seconds") or 1800)
+    except (TypeError, ValueError):
+        push_iv = 1800
+    cfg["push_interval_seconds"] = 30 if push_iv < 30 else push_iv
+    try:
+        cap = int(cfg.get("max_spool_samples") or 720)
+    except (TypeError, ValueError):
+        cap = 720
+    cfg["max_spool_samples"] = 30 if cap < 30 else cap
+    if not isinstance(cfg.get("extra_packages"), list):
+        cfg["extra_packages"] = []
+    if required:
+        missing = [k for k in ("server_url", "ingest_token", "environment") if not cfg.get(k)]
+        if missing:
+            raise SystemExit("config missing %s" % ", ".join(missing))
+    return cfg
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except (IOError, ValueError):
+        pass
+    return {}
+
+
+def save_state(state):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, separators=(",", ":"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.rename(tmp, STATE_PATH)
+
+
+class Lock(object):
+    def __enter__(self):
+        ensure_dirs()
+        self.fh = open(LOCK_PATH, "a+")
+        fcntl.flock(self.fh, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+        return False
+
+
+def run_cmd(args, timeout=20):
+    try:
+        proc = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            universal_newlines=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def r3(value):
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+def is_whole_disk(name):
+    if name.startswith(("loop", "ram", "dm-", "sr", "fd", "md", "zram", "nbd", "pmem")):
+        return False
+    if re.match(r"^nvme\d+n\d+$", name):
+        return True
+    if re.match(r"^mmcblk\d+$", name):
+        return True
+    if re.match(r"^(sd|vd|hd|xvd)[a-z]+$", name):
+        return True
+    return False
+
+
+def classify_nic(name, include_virtual):
+    """Physical uplinks and bonds only.
+
+    Open vSwitch bridges, VLAN interfaces, and virtual ports are skipped.
+    include_virtual adds tap/vnet/veth devices and still leaves bridges out.
+    """
+    if name in ("lo", "ovs-system") or name.startswith(("virbr", "br", "ovs")):
+        return None
+    if re.search(r"\.\d+$", name) or name.endswith(".local"):
+        return None
+    if name.startswith(("tap", "vnet", "veth", "vxlan", "geneve", "gre")):
+        return "virtual" if include_virtual else None
+    if name.startswith("bond"):
+        return "bond"
+    path = "/sys/class/net/" + name
+    if os.path.isdir(os.path.join(path, "bridge")):
+        return None
+    if os.path.isdir(os.path.join(path, "device")):
+        return "physical"
+    return "other" if include_virtual else None
+
+
+def read_cpu():
+    cpus = {}
+    with open("/proc/stat") as fh:
+        for line in fh:
+            if not line.startswith("cpu"):
+                break
+            parts = line.split()
+            name = "all" if parts[0] == "cpu" else parts[0][3:]
+            vals = []
+            for item in parts[1:11]:
+                vals.append(int(item))
+            while len(vals) < 10:
+                vals.append(0)
+            cpus[name] = vals
+    return cpus
+
+
+def read_disk_counters():
+    disks = {}
+    with open("/proc/diskstats") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 11:
+                continue
+            name = parts[2]
+            if not is_whole_disk(name):
+                continue
+            disks[name] = [
+                int(parts[3]),
+                int(parts[5]),
+                int(parts[6]),
+                int(parts[7]),
+                int(parts[9]),
+                int(parts[10]),
+            ]
+    return disks
+
+
+def read_net_counters(include_virtual):
+    nics = {}
+    with open("/proc/net/dev") as fh:
+        lines = fh.readlines()[2:]
+    for line in lines:
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        name = name.strip()
+        if classify_nic(name, include_virtual) is None:
+            continue
+        parts = rest.split()
+        if len(parts) < 10:
+            continue
+        nics[name] = [int(parts[0]), int(parts[1]), int(parts[8]), int(parts[9])]
+    return nics
+
+
+def read_counters(cfg):
+    return {
+        "mono": time.monotonic(),
+        "cpu": read_cpu(),
+        "disk": read_disk_counters(),
+        "net": read_net_counters(bool(cfg.get("include_virtual_nics"))),
+    }
+
+
+def read_load():
+    with open("/proc/loadavg") as fh:
+        parts = fh.read().split()
+    return {
+        "load1": float(parts[0]),
+        "load5": float(parts[1]),
+        "load15": float(parts[2]),
+    }
+
+
+def read_mem():
+    wanted = {
+        "MemTotal": "mem_total",
+        "MemAvailable": "mem_available",
+        "MemFree": "mem_free",
+        "Buffers": "buffers",
+        "Cached": "cached",
+        "SwapTotal": "swap_total",
+        "SwapFree": "swap_free",
+    }
+    out = {}
+    for key in wanted.values():
+        out[key] = 0
+    with open("/proc/meminfo") as fh:
+        for line in fh:
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            if key in wanted:
+                out[wanted[key]] = int(rest.split()[0]) * 1024
+    return out
+
+
+def cpu_percent(prev, curr):
+    rows = []
+    for name, curr_vals in curr.items():
+        prev_vals = prev.get(name)
+        if not prev_vals:
+            continue
+        delta = []
+        wrapped = False
+        for i in range(8):
+            diff = curr_vals[i] - prev_vals[i]
+            if diff < 0:
+                wrapped = True
+                break
+            delta.append(diff)
+        if wrapped:
+            continue
+        total = float(sum(delta))
+        if total <= 0:
+            continue
+        user, nice, system, idle, iowait, irq, soft, steal = delta
+        guest = max(0, curr_vals[8] - prev_vals[8])
+        guest_nice = max(0, curr_vals[9] - prev_vals[9])
+
+        def pct(value):
+            if value < 0:
+                value = 0
+            return r3(100.0 * value / total)
+
+        rows.append({
+            "cpu": name,
+            "usr": pct(user - guest),
+            "nice": pct(nice - guest_nice),
+            "sys": pct(system),
+            "iowait": pct(iowait),
+            "irq": pct(irq),
+            "soft": pct(soft),
+            "steal": pct(steal),
+            "guest": pct(guest),
+            "idle": pct(idle),
+        })
+
+    def sort_key(row):
+        if row["cpu"] == "all":
+            return (-1, 0)
+        try:
+            return (0, int(row["cpu"]))
+        except ValueError:
+            return (1, 0)
+
+    rows.sort(key=sort_key)
+    return rows
+
+
+def disk_rates(prev, curr, elapsed):
+    rows = []
+    for name in sorted(curr):
+        if name not in prev:
+            continue
+        curr_vals = curr[name]
+        prev_vals = prev[name]
+        delta = [curr_vals[i] - prev_vals[i] for i in range(6)]
+        if any(item < 0 for item in delta):
+            continue
+        reads, sec_r, read_ms, writes, sec_w, write_ms = delta
+        rows.append({
+            "device": name,
+            "read_await_ms": r3(float(read_ms) / reads) if reads else None,
+            "write_await_ms": r3(float(write_ms) / writes) if writes else None,
+            "read_iops": r3(reads / elapsed),
+            "write_iops": r3(writes / elapsed),
+            "read_bps": r3(sec_r * 512.0 / elapsed),
+            "write_bps": r3(sec_w * 512.0 / elapsed),
+        })
+    return rows
+
+
+def net_rates(prev, curr, elapsed):
+    rows = []
+    for name in sorted(curr):
+        if name not in prev:
+            continue
+        delta = [curr[name][i] - prev[name][i] for i in range(4)]
+        if any(item < 0 for item in delta):
+            continue
+        rows.append({
+            "iface": name,
+            "rx_bps": r3(delta[0] / elapsed),
+            "rx_pps": r3(delta[1] / elapsed),
+            "tx_bps": r3(delta[2] / elapsed),
+            "tx_pps": r3(delta[3] / elapsed),
+        })
+    return rows
+
+
+def make_sample(prev, curr):
+    elapsed = curr["mono"] - prev["mono"]
+    if elapsed <= 0:
+        return None
+    return {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "elapsed": r3(elapsed),
+        "load": read_load(),
+        "mem": read_mem(),
+        "cpu": cpu_percent(prev["cpu"], curr["cpu"]),
+        "disks": disk_rates(prev["disk"], curr["disk"], elapsed),
+        "nics": net_rates(prev["net"], curr["net"], elapsed),
+    }
+
+
+def read_os_release():
+    data = {}
+    try:
+        with open("/etc/os-release") as fh:
+            for line in fh:
+                if "=" not in line:
+                    continue
+                key, value = line.strip().split("=", 1)
+                data[key] = value.strip().strip('"')
+    except IOError:
+        pass
+    return data.get("PRETTY_NAME") or data.get("NAME") or "Linux"
+
+
+def read_cpuinfo():
+    model = ""
+    physical = set()
+    processors = 0
+    cpu_cores = 0
+    siblings = 0
+    with open("/proc/cpuinfo") as fh:
+        for line in fh:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            if key == "processor":
+                processors += 1
+            elif key == "model name" and not model:
+                model = value
+            elif key == "physical id":
+                physical.add(value)
+            elif key == "cpu cores" and not cpu_cores:
+                cpu_cores = int(value)
+            elif key == "siblings" and not siblings:
+                siblings = int(value)
+    sockets = len(physical) or (1 if processors else 0)
+    threads = int(siblings / cpu_cores) if cpu_cores else 1
+    return {
+        "cpu_model": model,
+        "sockets": sockets,
+        "cores_per_socket": cpu_cores,
+        "threads_per_core": threads or 1,
+        "cpus": processors,
+    }
+
+
+def read_addresses():
+    code, out = run_cmd(["ip", "-br", "addr"])
+    rows = []
+    if code != 0 and not out:
+        return rows
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        iface = parts[0]
+        for addr in parts[2:]:
+            ip = addr.split("/")[0]
+            if ip.startswith("127.") or ip.startswith("fe80:"):
+                continue
+            rows.append({"iface": iface, "addr": addr})
+    return rows
+
+
+def primary_ip(addresses):
+    by_iface = {}
+    for row in addresses:
+        by_iface.setdefault(row["iface"], []).append(row["addr"].split("/")[0])
+
+    def ipv4(ip):
+        parts = ip.split(".")
+        if len(parts) != 4 or ":" in ip:
+            return False
+        return True
+
+    for iface in ("br0", "bond0", "eth0", "ens3", "eno1"):
+        for ip in by_iface.get(iface, []):
+            if ipv4(ip):
+                return ip
+    for row in addresses:
+        ip = row["addr"].split("/")[0]
+        if ipv4(ip):
+            return ip
+    return ""
+
+
+def read_disk_inventory():
+    base = "/sys/block"
+    rows = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return rows
+    for name in names:
+        if not is_whole_disk(name):
+            continue
+        size = 0
+        try:
+            with open(os.path.join(base, name, "size")) as fh:
+                size = int(fh.read().strip()) * 512
+        except (IOError, ValueError):
+            pass
+        rotational = None
+        try:
+            with open(os.path.join(base, name, "queue", "rotational")) as fh:
+                rotational = fh.read().strip() == "1"
+        except IOError:
+            pass
+        model = ""
+        try:
+            with open(os.path.join(base, name, "device", "model")) as fh:
+                model = fh.read().strip()
+        except IOError:
+            pass
+        if is_vdisk(model):
+            continue
+        rows.append({
+            "name": name,
+            "size_bytes": size,
+            "rotational": rotational,
+            "model": model,
+        })
+    return rows
+
+
+def read_nic_inventory(include_virtual, addresses):
+    by_iface = {}
+    for row in addresses:
+        by_iface.setdefault(row["iface"], []).append(row["addr"])
+    rows = []
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return rows
+    for name in names:
+        path = "/sys/class/net/" + name
+        if not os.path.isdir(path):
+            continue
+        kind = classify_nic(name, include_virtual)
+        if kind is None:
+            continue
+        mac = ""
+        state = ""
+        speed = None
+        try:
+            with open(os.path.join(path, "address")) as fh:
+                mac = fh.read().strip()
+        except IOError:
+            pass
+        try:
+            with open(os.path.join(path, "operstate")) as fh:
+                state = fh.read().strip()
+        except IOError:
+            pass
+        try:
+            with open(os.path.join(path, "speed")) as fh:
+                value = int(fh.read().strip())
+            if value > 0:
+                speed = value
+        except (IOError, ValueError):
+            pass
+        rows.append({
+            "name": name,
+            "mac": mac,
+            "operstate": state,
+            "addresses": by_iface.get(name, []),
+            "kind": kind,
+            "speed_mbps": speed,
+        })
+    return rows
+
+
+def read_packages(extra):
+    names = list(PACKAGES)
+    for name in extra or []:
+        if name and name not in names:
+            names.append(str(name))
+    found = {}
+    for name in names:
+        code, out = run_cmd(
+            ["rpm", "-q", "--queryformat", "%{VERSION}-%{RELEASE}", name],
+            timeout=15,
+        )
+        text = out.strip()
+        if code == 0 and text and "not installed" not in text:
+            found[name] = text
+    return found
+
+
+def read_dominfo(name):
+    code, out = run_cmd(["virsh", "dominfo", name], timeout=20)
+    vcpus = None
+    memory_kib = None
+    if not out:
+        return vcpus, memory_kib
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if key == "CPU(s)":
+            try:
+                vcpus = int(value)
+            except ValueError:
+                pass
+        elif key == "Max memory":
+            try:
+                memory_kib = int(value.split()[0])
+            except (ValueError, IndexError):
+                pass
+    return vcpus, memory_kib
+
+
+def read_vms():
+    """Names come from `virsh list --all --title`.
+
+    The Title column is the human name (on AHV the Name column is often a UUID).
+    vCPU count and max memory come from `virsh dominfo`.
+    """
+    code, out = run_cmd(["virsh", "list", "--all", "--title"], timeout=30)
+    vms = []
+    if not out:
+        return vms
+    header = None
+    for line in out.splitlines():
+        if "Name" in line and "State" in line and line.strip().startswith("Id"):
+            header = line
+            continue
+        if header is None:
+            continue
+        stripped = line.strip()
+        if not stripped or set(stripped) <= set("-"):
+            continue
+        name_at = header.index("Name")
+        state_at = header.index("State")
+        if len(line) < state_at:
+            continue
+        dom_id = line[:name_at].strip()
+        name = line[name_at:state_at].strip()
+        if "Title" in header:
+            title_at = header.index("Title")
+            state = line[state_at:title_at].strip() if len(line) > state_at else ""
+            title = line[title_at:].strip() if len(line) > title_at else ""
+        else:
+            state = line[state_at:].strip()
+            title = ""
+        if not name:
+            continue
+        vcpus, memory_kib = read_dominfo(name)
+        vms.append({
+            "id": dom_id,
+            "name": name,
+            "title": title,
+            "state": state,
+            "vcpus": vcpus,
+            "memory_bytes": memory_kib * 1024 if memory_kib else None,
+        })
+        if len(vms) >= 500:
+            break
+    return vms
+
+
+def read_extra():
+    extra = {}
+    base = "/etc/nutanix"
+    if not os.path.isdir(base):
+        return extra
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return extra
+    for name in names:
+        if not (name.startswith("release") or name in ("version", "ahv.json")):
+            continue
+        path = os.path.join(base, name)
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) > 4000:
+                continue
+            with open(path) as fh:
+                extra["nutanix:" + name] = fh.read().strip()
+        except (IOError, OSError):
+            continue
+    return extra
+
+
+def read_sys(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except (IOError, OSError):
+        return ""
+
+
+def which(name):
+    for directory in ("/usr/sbin", "/sbin", "/usr/bin", "/bin"):
+        path = os.path.join(directory, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def clean_dmi(value):
+    text = re.sub(r"\s+", " ", (value or "").strip())
+    if text.lower() in (
+        "",
+        "not specified",
+        "not present",
+        "not provided",
+        "unknown",
+        "n/a",
+        "na",
+        "to be filled by o.e.m.",
+        "default string",
+        "0123456789",
+        "none",
+    ):
+        return ""
+    return text
+
+
+def dmi_records(text):
+    records = []
+    current = None
+    for line in (text or "").splitlines():
+        if line.startswith("Handle "):
+            if current:
+                records.append(current)
+            current = {"handle": line.strip(), "fields": {}}
+            continue
+        if current is None or not line.startswith("\t") or line.startswith("\t\t"):
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        current["fields"][key.strip()] = value.strip()
+    if current:
+        records.append(current)
+    return records
+
+
+def dmi_type(record):
+    match = re.search(r"DMI type (\d+)", record.get("handle") or "")
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def mem_bytes(text):
+    parts = (text or "").split()
+    if len(parts) < 2:
+        return None
+    try:
+        number = float(parts[0].replace(",", ""))
+    except ValueError:
+        return None
+    unit = parts[1].upper()
+    scale = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+    if unit not in scale:
+        return None
+    return int(number * scale[unit])
+
+
+def ahci_version(raw):
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    try:
+        value = int(text, 16)
+    except ValueError:
+        return raw.strip()
+    major = (value >> 16) & 0xFF
+    minor = (value >> 8) & 0xFF
+    patch = value & 0xFF
+    return "%d.%d.%d" % (major, minor, patch)
+
+
+def read_lspci_names():
+    binary = which("lspci")
+    names = {}
+    if not binary:
+        return names
+    code, out = run_cmd([binary, "-Dnn"], timeout=15)
+    for line in out.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and re.match(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$", parts[0]):
+            names[parts[0]] = parts[1].strip()
+    return names
+
+
+def short_pci(line):
+    text = line or ""
+    if ": " in text:
+        text = text.split(": ", 1)[1]
+    text = re.sub(r"\s+\[[0-9a-fA-F]{4}:[0-9a-fA-F]{4}\]", "", text)
+    text = re.sub(r"\s+\(rev [0-9a-fA-F]+\)\s*$", "", text)
+    return text.strip()
+
+
+def pci_revision(line):
+    match = re.search(r"\(rev ([0-9a-fA-F]+)\)", line or "")
+    if not match:
+        return ""
+    return match.group(1)
+
+
+def read_pci_devices():
+    names = read_lspci_names()
+    base = "/sys/bus/pci/devices"
+    rows = []
+    if not os.path.isdir(base):
+        return rows
+    for addr in sorted(os.listdir(base)):
+        path = os.path.join(base, addr)
+        klass = read_sys(os.path.join(path, "class")).lower().replace("0x", "")
+        if len(klass) < 4:
+            continue
+        driver = ""
+        link = os.path.join(path, "driver")
+        if os.path.islink(link):
+            try:
+                driver = os.path.basename(os.path.realpath(link))
+            except OSError:
+                driver = ""
+        line = names.get(addr, "")
+        rows.append({
+            "address": addr,
+            "class": klass[0:2],
+            "subclass": klass[2:4],
+            "driver": driver,
+            "revision": pci_revision(line),
+            "name": short_pci(line),
+        })
+    return rows
+
+
+def read_scsi_by_pci():
+    found = {}
+    base = "/sys/class/scsi_host"
+    if not os.path.isdir(base):
+        return found
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name)
+        try:
+            device = os.path.realpath(os.path.join(path, "device"))
+        except OSError:
+            continue
+        match = re.search(r"([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])", device)
+        if not match:
+            continue
+        addr = match.group(1)
+        slot = found.setdefault(addr, {"firmware": ""})
+        version = read_sys(os.path.join(path, "version"))
+        if version and not slot["firmware"]:
+            slot["firmware"] = version
+        ahci = read_sys(os.path.join(path, "ahci_host_version"))
+        if ahci and not slot["firmware"]:
+            pretty = ahci_version(ahci)
+            slot["firmware"] = ("AHCI " + pretty) if pretty else ""
+    return found
+
+
+def read_cpu_details():
+    microcode = ""
+    cache = ""
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if ":" not in line:
+                    continue
+                key, value = line.split(":", 1)
+                key = key.strip()
+                value = value.strip()
+                if key == "microcode" and not microcode:
+                    microcode = value
+                elif key == "cache size" and not cache:
+                    cache = value
+                if microcode and cache:
+                    break
+    except IOError:
+        pass
+    return microcode, cache
+
+
+def read_identity():
+    base = "/sys/class/dmi/id"
+    fields = (
+        "sys_vendor", "product_name", "product_version", "product_serial", "product_uuid",
+        "bios_vendor", "bios_version", "bios_date", "bios_release",
+        "board_vendor", "board_name", "board_version", "board_serial",
+        "chassis_vendor", "chassis_serial",
+    )
+    data = {}
+    for name in fields:
+        data[name] = clean_dmi(read_sys(os.path.join(base, name)))
+    return data
+
+
+def read_bmc():
+    binary = which("ipmitool")
+    if not binary:
+        return {}
+    code, out = run_cmd([binary, "mc", "info"], timeout=15)
+    if not out:
+        return {}
+    wanted = {
+        "firmware revision": "firmware",
+        "ipmi version": "ipmi_version",
+        "manufacturer name": "manufacturer",
+        "product name": "product",
+        "device available": "available",
+    }
+    info = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        mapped = wanted.get(key.strip().lower())
+        if mapped:
+            info[mapped] = clean_dmi(value) or value.strip()
+    if info.get("product", "").lower().startswith("unknown"):
+        info["product"] = ""
+    return info
+
+
+def parse_smartctl(text):
+    info = {}
+    for line in (text or "").splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        info[key.strip()] = value.strip()
+    firmware = info.get("Firmware Version") or ""
+    serial = info.get("Serial Number") or ""
+    model = info.get("Device Model") or info.get("Model Number") or ""
+    transport = ""
+    sata = info.get("SATA Version is") or ""
+    if sata:
+        transport = sata
+    elif info.get("NVMe Version"):
+        transport = "NVMe " + info.get("NVMe Version")
+    rotation = info.get("Rotation Rate") or ""
+    return {
+        "model": clean_dmi(model),
+        "serial": clean_dmi(serial),
+        "firmware": clean_dmi(firmware),
+        "transport": transport,
+        "rotation": rotation,
+    }
+
+
+def read_storage():
+    base = "/sys/block"
+    rows = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return rows
+    smart = which("smartctl")
+    checked = 0
+    for name in names:
+        if not is_whole_disk(name):
+            continue
+        path = os.path.join(base, name)
+        size = 0
+        try:
+            size = int(read_sys(os.path.join(path, "size")) or "0") * 512
+        except ValueError:
+            size = 0
+        rotational = read_sys(os.path.join(path, "queue", "rotational")) == "1"
+        model = clean_dmi(read_sys(os.path.join(path, "device", "model")))
+        vendor = clean_dmi(read_sys(os.path.join(path, "device", "vendor")))
+        revision = clean_dmi(read_sys(os.path.join(path, "device", "rev")))
+        virtual = vendor.upper() == "NUTANIX" or model.upper() == "VDISK"
+        firmware = revision
+        serial = ""
+        transport = ""
+        if name.startswith("nvme"):
+            transport = "NVMe"
+            parent = os.path.dirname(os.path.realpath(os.path.join(path, "device")))
+            firmware = clean_dmi(read_sys(os.path.join(parent, "firmware_rev"))) or firmware
+            serial = clean_dmi(read_sys(os.path.join(parent, "serial")))
+            model = clean_dmi(read_sys(os.path.join(parent, "model"))) or model
+        if smart and not virtual and checked < 16:
+            checked += 1
+            code, out = run_cmd([smart, "-n", "standby", "-i", "/dev/" + name], timeout=12)
+            parsed = parse_smartctl(out)
+            if parsed["firmware"]:
+                firmware = parsed["firmware"]
+            if parsed["serial"]:
+                serial = parsed["serial"]
+            if parsed["model"]:
+                model = parsed["model"]
+            if parsed["transport"]:
+                transport = parsed["transport"]
+            if parsed["rotation"] == "Solid State Device":
+                rotational = False
+        if not transport:
+            transport = "SATA" if vendor.upper() == "ATA" else ("virtual" if virtual else "")
+        if virtual and firmware in ("0", "0.0", "00"):
+            firmware = ""
+        if virtual and vendor and model and vendor.upper() not in model.upper():
+            model = (vendor + " " + model).strip()
+        if virtual or is_vdisk(model, vendor):
+            continue
+        rows.append({
+            "name": name,
+            "size_bytes": size,
+            "model": model,
+            "vendor": vendor,
+            "serial": serial,
+            "firmware": firmware,
+            "transport": transport,
+            "rotational": rotational,
+            "kind": "virtual" if virtual else "disk",
+        })
+        if len(rows) >= 128:
+            break
+    return rows
+
+
+def read_hardware(include_virtual):
+    """Inventory that does not change every minute: firmware and parts.
+
+    BIOS, board, DIMMs and CPUs come from dmidecode. BMC firmware comes from
+    ipmitool. Disk firmware comes from smartctl. NIC firmware comes from
+    ethtool. HBAs and display adapters come from PCI. A card bound to
+    vfio-pci is passed through to a guest, so its firmware is not visible here.
+    """
+    identity = read_identity()
+    microcode, cache = read_cpu_details()
+    dmi_text = ""
+    dmidecode = which("dmidecode")
+    if dmidecode:
+        code, dmi_text = run_cmd([dmidecode, "-t", "0,4,16,17,39"], timeout=20)
+    records = dmi_records(dmi_text)
+    bios = {
+        "vendor": identity.get("bios_vendor") or "",
+        "version": identity.get("bios_version") or "",
+        "date": identity.get("bios_date") or "",
+        "release": identity.get("bios_release") or "",
+        "rom_size": "",
+    }
+    sockets = []
+    dimms = []
+    empty_slots = 0
+    ecc = ""
+    power = []
+    for record in records:
+        kind = dmi_type(record)
+        fields = record["fields"]
+        if kind == 0:
+            bios["rom_size"] = clean_dmi(fields.get("ROM Size"))
+            bios["vendor"] = clean_dmi(fields.get("Vendor")) or bios["vendor"]
+            bios["version"] = clean_dmi(fields.get("Version")) or bios["version"]
+            bios["date"] = clean_dmi(fields.get("Release Date")) or bios["date"]
+        elif kind == 4:
+            status = fields.get("Status") or ""
+            if "Unpopulated" in status:
+                continue
+            sockets.append({
+                "socket": clean_dmi(fields.get("Socket Designation")),
+                "manufacturer": clean_dmi(fields.get("Manufacturer")),
+                "model": clean_dmi(fields.get("Version")),
+                "signature": clean_dmi(fields.get("Signature")),
+                "cores": clean_dmi(fields.get("Core Count")),
+                "threads": clean_dmi(fields.get("Thread Count")),
+                "current_speed": clean_dmi(fields.get("Current Speed")),
+                "max_speed": clean_dmi(fields.get("Max Speed")),
+                "upgrade": clean_dmi(fields.get("Upgrade")),
+                "status": clean_dmi(status),
+            })
+        elif kind == 16 and not ecc:
+            ecc = clean_dmi(fields.get("Error Correction Type"))
+        elif kind == 17:
+            size = fields.get("Size") or ""
+            if size.lower() in ("no module installed", "not installed", "not provided"):
+                empty_slots += 1
+                continue
+            dimms.append({
+                "locator": clean_dmi(fields.get("Locator")),
+                "bank": clean_dmi(fields.get("Bank Locator")),
+                "size": clean_dmi(size),
+                "size_bytes": mem_bytes(size),
+                "type": clean_dmi(fields.get("Type")),
+                "speed": clean_dmi(fields.get("Speed")),
+                "configured_speed": clean_dmi(fields.get("Configured Memory Speed") or fields.get("Configured Clock Speed")),
+                "manufacturer": clean_dmi(fields.get("Manufacturer")),
+                "part_number": clean_dmi(fields.get("Part Number")),
+                "serial": clean_dmi(fields.get("Serial Number")),
+                "rank": clean_dmi(fields.get("Rank")),
+                "form_factor": clean_dmi(fields.get("Form Factor")),
+            })
+        elif kind == 39:
+            status = fields.get("Status") or ""
+            if "Not Present" in status:
+                continue
+            power.append({
+                "location": clean_dmi(fields.get("Location")),
+                "manufacturer": clean_dmi(fields.get("Manufacturer")),
+                "model": clean_dmi(fields.get("Model Part Number") or fields.get("Name")),
+                "serial": clean_dmi(fields.get("Serial Number")),
+                "revision": clean_dmi(fields.get("Revision")),
+                "capacity": clean_dmi(fields.get("Max Power Capacity")),
+                "status": clean_dmi(status),
+            })
+    scsi = read_scsi_by_pci()
+    pci_devices = read_pci_devices()
+    controllers = []
+    gpus = []
+    storage_sub = {"00", "01", "04", "05", "06", "07", "08"}
+    for dev in pci_devices:
+        note = ""
+        if dev["driver"] == "vfio-pci":
+            note = "Passed through to a guest. Firmware is not visible on this hypervisor."
+        firmware = (scsi.get(dev["address"]) or {}).get("firmware") or ""
+        if dev["class"] == "01" and dev["subclass"] in storage_sub:
+            controllers.append({
+                "address": dev["address"],
+                "name": dev["name"],
+                "driver": dev["driver"],
+                "revision": dev["revision"],
+                "firmware": firmware,
+                "note": note,
+            })
+        elif dev["class"] == "0c" and dev["subclass"] == "04":
+            controllers.append({
+                "address": dev["address"],
+                "name": dev["name"],
+                "driver": dev["driver"],
+                "revision": dev["revision"],
+                "firmware": firmware,
+                "note": note,
+            })
+        elif dev["class"] in ("03", "12"):
+            gpus.append({
+                "address": dev["address"],
+                "name": dev["name"],
+                "driver": dev["driver"],
+                "revision": dev["revision"],
+                "firmware": "",
+                "note": note,
+            })
+    nvidia = which("nvidia-smi")
+    if nvidia:
+        code, out = run_cmd(
+            [nvidia, "--query-gpu=pci.bus_id,name,vbios_version,driver_version", "--format=csv,noheader"],
+            timeout=20,
+        )
+        for line in out.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) < 4:
+                continue
+            bus = parts[0].lower()
+            if bus.startswith("00000000:"):
+                bus = bus[4:]
+            matched = False
+            for gpu in gpus:
+                if gpu["address"].lower().endswith(bus) or bus.endswith(gpu["address"].lower()):
+                    gpu["name"] = parts[1] or gpu["name"]
+                    gpu["firmware"] = parts[2]
+                    gpu["driver"] = gpu["driver"] or "nvidia"
+                    gpu["driver_version"] = parts[3]
+                    matched = True
+            if not matched:
+                gpus.append({
+                    "address": bus,
+                    "name": parts[1],
+                    "driver": "nvidia",
+                    "driver_version": parts[3],
+                    "revision": "",
+                    "firmware": parts[2],
+                    "note": "",
+                })
+    ethtool = which("ethtool")
+    nics = []
+    net = "/sys/class/net"
+    if os.path.isdir(net):
+        for name in sorted(os.listdir(net)):
+            kind = classify_nic(name, include_virtual)
+            if kind not in ("physical", "bond", "virtual"):
+                continue
+            path = os.path.join(net, name)
+            mac = read_sys(os.path.join(path, "address"))
+            speed = read_sys(os.path.join(path, "speed"))
+            try:
+                speed_mbps = int(speed)
+            except ValueError:
+                speed_mbps = None
+            if speed_mbps is not None and speed_mbps < 0:
+                speed_mbps = None
+            oper = read_sys(os.path.join(path, "operstate"))
+            bus = ""
+            device_link = os.path.join(path, "device")
+            if os.path.islink(device_link):
+                try:
+                    bus = os.path.basename(os.path.realpath(device_link))
+                except OSError:
+                    bus = ""
+            driver = ""
+            driver_version = ""
+            firmware = ""
+            if ethtool and kind != "bond":
+                code, out = run_cmd([ethtool, "-i", name], timeout=8)
+                for line in out.splitlines():
+                    if ":" not in line:
+                        continue
+                    key, value = line.split(":", 1)
+                    key = key.strip().lower()
+                    value = value.strip()
+                    if key == "driver":
+                        driver = value
+                    elif key == "version":
+                        driver_version = value
+                    elif key == "firmware-version":
+                        firmware = value
+                    elif key == "bus-info" and value and not bus:
+                        bus = value
+            device_name = ""
+            if bus:
+                for dev in pci_devices:
+                    if dev["address"] == bus:
+                        device_name = dev["name"]
+                        break
+            nics.append({
+                "name": name,
+                "kind": kind,
+                "mac": mac,
+                "operstate": oper,
+                "speed_mbps": speed_mbps,
+                "driver": driver,
+                "driver_version": driver_version,
+                "firmware": firmware,
+                "bus": bus,
+                "device": device_name,
+            })
+            if len(nics) >= 64:
+                break
+    return {
+        "system": {
+            "vendor": identity.get("sys_vendor") or "",
+            "product": identity.get("product_name") or "",
+            "version": identity.get("product_version") or "",
+            "serial": identity.get("product_serial") or "",
+            "uuid": identity.get("product_uuid") or "",
+        },
+        "bios": bios,
+        "board": {
+            "vendor": identity.get("board_vendor") or "",
+            "name": identity.get("board_name") or "",
+            "version": identity.get("board_version") or "",
+            "serial": identity.get("board_serial") or "",
+        },
+        "chassis": {
+            "vendor": identity.get("chassis_vendor") or "",
+            "serial": identity.get("chassis_serial") or "",
+        },
+        "bmc": read_bmc(),
+        "cpu": {
+            "microcode": microcode,
+            "cache": cache,
+            "sockets": sockets[:16],
+        },
+        "memory": {
+            "ecc": ecc,
+            "empty_slots": empty_slots,
+            "dimms": dimms[:128],
+        },
+        "storage": read_storage(),
+        "controllers": controllers[:32],
+        "nics": nics,
+        "gpus": gpus[:16],
+        "power": power[:8],
+    }
+
+
+def collect_inventory(cfg):
+    uname = os.uname()
+    addresses = read_addresses()
+    cpu = read_cpuinfo()
+    mem = read_mem()
+    vms = read_vms()
+    include_virtual = bool(cfg.get("include_virtual_nics"))
+    inventory = {
+        "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "kernel": uname.release,
+        "distro": read_os_release(),
+        "arch": uname.machine,
+        "mem_total_bytes": mem.get("mem_total") or 0,
+        "vm_count": len(vms),
+        "vms": vms[:500],
+        "packages": read_packages(cfg.get("extra_packages")),
+        "addresses": addresses,
+        "disks": read_disk_inventory(),
+        "nics": read_nic_inventory(include_virtual, addresses),
+        "hardware": read_hardware(include_virtual),
+        "extra": read_extra(),
+        "primary_ip": primary_ip(addresses),
+    }
+    inventory.update(cpu)
+    return inventory
+
+
+def append_sample(sample):
+    with open(SPOOL_PATH, "ab") as fh:
+        fh.write(json.dumps(sample, separators=(",", ":")).encode("utf-8"))
+        fh.write(b"\n")
+        fh.flush()
+
+
+def read_spool_lines(offset):
+    if not os.path.exists(SPOOL_PATH):
+        return [], offset
+    with open(SPOOL_PATH, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read()
+    lines = []
+    for raw in data.splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            lines.append(json.loads(raw.decode("utf-8")))
+        except ValueError:
+            log("skipping a corrupt spool line")
+    return lines, offset + len(data)
+
+
+def trim_spool(state, limit):
+    lines, end = read_spool_lines(int(state.get("sent_offset") or 0))
+    if len(lines) <= limit:
+        return lines, end
+    dropped = len(lines) - limit
+    lines = lines[-limit:]
+    tmp = SPOOL_PATH + ".tmp"
+    with open(tmp, "wb") as fh:
+        for line in lines:
+            fh.write(json.dumps(line, separators=(",", ":")).encode("utf-8"))
+            fh.write(b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.rename(tmp, SPOOL_PATH)
+    state["sent_offset"] = 0
+    save_state(state)
+    log("dropped %d old unsent samples to keep the local spool small" % dropped)
+    return lines, os.path.getsize(SPOOL_PATH)
+
+
+def take_sample_unlocked(cfg, state, wait_if_short):
+    prev = state.get("counters")
+    if not isinstance(prev, dict) or "mono" not in prev:
+        prev = read_counters(cfg)
+        sleep_for(5 if wait_if_short else 1)
+        if stop_requested:
+            return None
+        curr = read_counters(cfg)
+    else:
+        curr = read_counters(cfg)
+        elapsed = curr["mono"] - float(prev.get("mono") or 0)
+        if elapsed < 1:
+            sleep_for(5 if wait_if_short else 1)
+            if stop_requested:
+                return None
+            curr = read_counters(cfg)
+        elif curr["mono"] < float(prev.get("mono") or 0):
+            state["counters"] = curr
+            save_state(state)
+            return None
+    sample = make_sample(prev, curr)
+    state["counters"] = curr
+    save_state(state)
+    if sample is None:
+        return None
+    # A long gap (service restart, clock jump) is not a one-minute sample.
+    # Drop it and let the next interval establish a clean rate.
+    limit = max(int(cfg.get("interval_seconds") or 60) * 3, 180)
+    if sample["elapsed"] > limit:
+        log("skipped a %.0fs counter gap; the next sample will cover one interval" % sample["elapsed"])
+        return None
+    append_sample(sample)
+    return sample
+
+
+def is_vdisk(model, vendor=""):
+    text = (model or "").strip().lower()
+    vend = (vendor or "").strip().lower()
+    return text == "vdisk" or text.endswith(" vdisk") or vend == "nutanix" and text == "vdisk"
+
+
+def smart_counters(text):
+    counters = {}
+    attr = re.compile(r"^\s*\d+\s+(\S+)\s+\S+\s+\d+\s+\d+\s+\d+\s+\S+\s+\S+\s+\S+\s+(\S+)")
+    for line in (text or "").splitlines():
+        match = attr.match(line)
+        if match:
+            raw = match.group(2).split("(")[0]
+            try:
+                counters[match.group(1)] = int(raw, 16) if raw.lower().startswith("0x") else int(float(raw))
+            except ValueError:
+                pass
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        mapped = {
+            "Media and Data Integrity Errors": "media_errors",
+            "Error Information Log Entries": "error_log_entries",
+            "Critical Warning": "critical_warning",
+        }.get(key.strip())
+        if not mapped:
+            continue
+        token = value.strip().split()[0] if value.strip() else ""
+        try:
+            counters[mapped] = int(token, 16) if token.lower().startswith("0x") else int(token)
+        except ValueError:
+            pass
+    return counters
+
+
+def smartctl_useful(text):
+    lowered = (text or "").lower()
+    if "critical warning" in lowered or "critical_warning" in lowered:
+        return True
+    if "smart overall-health" in lowered or "smart health status" in lowered:
+        return True
+    if "reallocated" in lowered or "media and data integrity" in lowered or "available spare" in lowered:
+        return True
+    return False
+
+
+def read_nvme_log(nvme_bin, name):
+    """SMART and error counts for an NVMe disk smartctl cannot read.
+
+    Error log is taken from /dev/spdk/<name> when that path exists, which is
+    where SPDK exposes the same disk.
+    """
+    kernel = "/dev/" + name
+    spdk = "/dev/spdk/" + name
+    smart = ""
+    for path in (kernel, spdk):
+        if not os.path.exists(path):
+            continue
+        text = cmd_text([nvme_bin, "smart-log", path], 15, 20000)
+        if "critical_warning" in (text or "").lower():
+            smart = text
+            break
+    if not smart:
+        return ""
+    error_paths = []
+    if os.path.exists(spdk):
+        error_paths.append(spdk)
+    if os.path.exists(kernel):
+        error_paths.append(kernel)
+    counts = []
+    for path in error_paths:
+        text = cmd_text([nvme_bin, "error-log", path], 15, 30000)
+        for line in (text or "").splitlines():
+            if "error_count" not in line.lower() or ":" not in line:
+                continue
+            counts.append(line.strip())
+            if len(counts) >= 64:
+                break
+        if counts:
+            break
+    body = smart
+    if counts:
+        body = smart + "\n" + "\n".join(counts)
+    return body[:20000]
+
+
+def read_smart_reports():
+    smartctl = which("smartctl")
+    nvme_bin = find_tool("nvme", ["/usr/sbin/nvme", "/usr/local/sbin/nvme", "/usr/local/bin/nvme"])
+    if not smartctl and not nvme_bin:
+        return []
+    rows = []
+    deadline = time.time() + 60
+    try:
+        names = sorted(os.listdir("/sys/block"))
+    except OSError:
+        return rows
+    for name in names:
+        if time.time() > deadline or len(rows) >= 16:
+            break
+        if not is_whole_disk(name):
+            continue
+        model = ""
+        try:
+            with open("/sys/block/%s/device/model" % name) as fh:
+                model = fh.read()
+        except IOError:
+            pass
+        if is_vdisk(model):
+            continue
+        out = ""
+        if smartctl:
+            code, out = run_cmd([smartctl, "-a", "-T", "permissive", "/dev/" + name], timeout=15)
+        if smartctl_useful(out):
+            rows.append({"device": name, "text": out[:20000], "counters": smart_counters(out)})
+            continue
+        if nvme_bin and re.match(r"^nvme\d+n\d+$", name):
+            text = read_nvme_log(nvme_bin, name)
+            if text:
+                rows.append({"device": name, "text": text, "counters": {}})
+    return rows
+
+
+def read_ipmi_sel():
+    binary = which("ipmitool")
+    if not binary:
+        return []
+    code, out = run_cmd([binary, "sel", "list"], timeout=20)
+    if not (out or "").strip():
+        return []
+    events = []
+    for line in out.splitlines():
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 4 or not parts[0]:
+            continue
+        when = (parts[1] + " " + parts[2]).strip()
+        message = " | ".join(parts[3:])[:500]
+        events.append({
+            "key": "|".join((parts[0], when, message[:120]))[:240],
+            "id": parts[0][:40],
+            "when": when[:80],
+            "message": message,
+            "raw": line.strip()[:500],
+        })
+        if len(events) >= 400:
+            break
+    return events
+
+
+def useful_nic_counter(name):
+    text = name.lower()
+    if "fdir_miss" in text:
+        return False
+    interest = ("error", "err", "drop", "crc", "fcs", "fail", "timeout", "abort", "miss", "discard", "fault", "jabber", "runt", "collision", "carrier", "fifo", "oversize", "undersize", "malform", "illegal", "symbol", "length", "reset", "watchdog", "align")
+    plain = ("packet", "pkt", "byte", "good", "multicast", "broadcast", "unicast", "pause", "xsk", "lro", "gro")
+    if any(word in text for word in plain) and not any(word in text for word in ("error", "err", "drop", "crc", "fail", "miss", "discard")):
+        return False
+    return any(word in text for word in interest)
+
+
+def read_ethtool_stats():
+    binary = which("ethtool")
+    if not binary:
+        return []
+    rows = []
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return rows
+    for name in names:
+        if classify_nic(name, False) != "physical":
+            continue
+        code, out = run_cmd([binary, "-S", name], timeout=8)
+        counters = {}
+        for line in (out or "").splitlines():
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip()
+            if not useful_nic_counter(key):
+                continue
+            try:
+                counters[key] = int(value.strip())
+            except ValueError:
+                continue
+            if len(counters) >= 80:
+                break
+        if counters:
+            rows.append({"iface": name, "counters": counters})
+    return rows
+
+
+def read_bonds():
+    binary = which("ovs-appctl")
+    if not binary:
+        return {"text": ""}
+    code, out = run_cmd([binary, "bond/show"], timeout=15)
+    kept = []
+    for line in (out or "").splitlines():
+        if re.match(r"^\s*hash\s+\d+\s*:", line):
+            continue
+        kept.append(line.rstrip())
+        if len(kept) >= 500:
+            break
+    return {"text": "\n".join(kept).strip()[:30000]}
+
+
+def read_lldp():
+    binary = which("lldpctl")
+    if not binary:
+        return {"available": False, "text": ""}
+    code, out = run_cmd([binary], timeout=20)
+    return {"available": True, "text": (out or "").strip()[:40000]}
+
+
+def find_tool(name, extras):
+    candidates = []
+    for path in extras:
+        if path and path not in candidates:
+            candidates.append(path)
+    found = which(name)
+    if found and found not in candidates:
+        candidates.append(found)
+    for directory in (os.environ.get("PATH") or "").split(":"):
+        if not directory:
+            continue
+        path = os.path.join(directory, name)
+        if path not in candidates:
+            candidates.append(path)
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def cmd_text(args, timeout, limit):
+    code, out = run_cmd(args, timeout=timeout)
+    return (out or "").strip()[:limit]
+
+
+def marvell_rejected(text):
+    lowered = (text or "").lower()
+    return any(bad in lowered for bad in (
+        "no adapter",
+        "no hba found",
+        "invalid pd",
+        "invalid id",
+        "does not exist",
+        "unrecognized command",
+        "unknown command",
+        "command not found",
+    ))
+
+
+def marvell_disk_ids(text):
+    ids = []
+    pattern = re.compile(r"(?im)^(?:pd raid setup|pd id|pds)\s*:\s*([0-9]+(?:\s+[0-9]+)*)\s*$")
+    for match in pattern.finditer(text or ""):
+        for part in match.group(1).split():
+            if part not in ids:
+                ids.append(part)
+    return ids[:4]
+
+
+def marvell_members(binary, flag, ids, deadline):
+    disks = []
+    for disk_id in ids:
+        if time.time() > deadline:
+            break
+        info = cmd_text([binary, "info", "-o", "pd", "-i", disk_id], 12, 15000)
+        smart = cmd_text([binary, "smart", flag, disk_id], 15, 20000)
+        if marvell_rejected(info):
+            info = ""
+        if marvell_rejected(smart) or "smart" not in (smart or "").lower():
+            smart = ""
+        if not info and not smart:
+            continue
+        disks.append({"id": disk_id, "info": info, "smart": smart})
+    return disks
+
+
+def read_marvell():
+    """Read a Marvell SATA riser with mvcli, or an NVMe riser with mnv_cli.
+
+    The event log is not read. Displaying it can erase the controller's copy.
+    """
+    try:
+        return read_marvell_unlocked()
+    except Exception as exc:
+        log("marvell collection failed: %s" % exc)
+        return None
+
+
+def read_marvell_unlocked():
+    deadline = time.time() + 45
+    controllers = []
+    mnv = find_tool("mnv_cli", [
+        "/mnv_cli",
+        "/usr/local/bin/mnv_cli",
+        "/usr/local/sbin/mnv_cli",
+        "/usr/sbin/mnv_cli",
+        "/opt/marvell/mnv_cli",
+        "/opt/marvell/mnvcli/mnv_cli",
+    ])
+    mv = find_tool("mvcli", [
+        "/mvcli",
+        "/usr/local/bin/mvcli",
+        "/usr/local/sbin/mvcli",
+        "/usr/sbin/mvcli",
+        "/opt/marvell/mvcli",
+        "/opt/boss-s1/mvcli",
+    ])
+    if mnv and time.time() < deadline:
+        item = read_mnv(mnv, deadline)
+        if item:
+            controllers.append(item)
+    if mv and time.time() < deadline:
+        item = read_mvcli(mv, deadline)
+        if item:
+            controllers.append(item)
+    if not controllers:
+        return None
+    return {"controllers": controllers}
+
+
+def read_mnv(binary, deadline):
+    hba = cmd_text([binary, "info", "-o", "hba"], 15, 20000)
+    vd = cmd_text([binary, "info", "-o", "vd"], 15, 20000)
+    pd = cmd_text([binary, "info", "-o", "pd"], 15, 20000)
+    if marvell_rejected(hba):
+        hba = ""
+    if marvell_rejected(vd):
+        vd = ""
+    if marvell_rejected(pd):
+        pd = ""
+    if not hba and not vd:
+        return None
+    ids = marvell_disk_ids(vd + "\n" + pd) or ["0", "1"]
+    disks = marvell_members(binary, "-i", ids, deadline)
+    nvme = ""
+    nvme_bin = find_tool("nvme", [])
+    if nvme_bin and time.time() < deadline:
+        nvme = cmd_text([nvme_bin, "list"], 12, 8000)
+    pci = ""
+    lspci = find_tool("lspci", ["/usr/sbin/lspci", "/sbin/lspci"])
+    if lspci and time.time() < deadline:
+        listed = cmd_text([lspci, "-nn"], 10, 60000)
+        lines = []
+        for line in listed.splitlines():
+            lowered = line.lower()
+            if "marvell" in lowered or "1b4b:" in lowered:
+                lines.append(line.rstrip())
+        pci = "\n".join(lines)[:4000]
+    return {
+        "tool": "mnv_cli",
+        "hba": hba,
+        "vd": vd,
+        "pd": pd,
+        "disks": disks,
+        "nvme": nvme,
+        "pci": pci,
+    }
+
+
+def read_mvcli(binary, deadline):
+    hba = cmd_text([binary, "info", "-o", "hba"], 15, 20000)
+    vd = cmd_text([binary, "info", "-o", "vd"], 15, 20000)
+    pd = cmd_text([binary, "info", "-o", "pd"], 15, 20000)
+    if marvell_rejected(hba):
+        hba = ""
+    if marvell_rejected(vd):
+        vd = ""
+    if marvell_rejected(pd):
+        pd = ""
+    if not hba and not vd:
+        return None
+    ids = marvell_disk_ids(vd + "\n" + pd)
+    if not ids:
+        ids = marvell_disk_ids(pd) or ["0", "1"]
+    disks = marvell_members(binary, "-p", ids, deadline)
+    blk = cmd_text([binary, "info", "-o", "blk"], 12, 8000) if time.time() < deadline else ""
+    devmap = cmd_text([binary, "devmap"], 12, 8000) if time.time() < deadline else ""
+    if marvell_rejected(blk):
+        blk = ""
+    if marvell_rejected(devmap):
+        devmap = ""
+    return {
+        "tool": "mvcli",
+        "hba": hba,
+        "vd": vd,
+        "pd": pd,
+        "disks": disks,
+        "blk": blk,
+        "devmap": devmap,
+    }
+
+
+def collect_checks(state):
+    now = time.time()
+    due_smart = now - float(state.get("smart_at") or 0) >= 3600
+    due_lldp = now - float(state.get("lldp_at") or 0) >= 86400
+    checks = {"ipmi": read_ipmi_sel(), "ethtool": read_ethtool_stats(), "bonds": read_bonds()}
+    if due_smart:
+        checks["smart"] = read_smart_reports()
+        marvell = read_marvell()
+        if marvell:
+            checks["marvell"] = marvell
+    if due_lldp:
+        checks["lldp"] = read_lldp()
+    return checks, due_smart, due_lldp
+
+
+def push_unlocked(cfg, state):
+    limit = int(cfg.get("max_spool_samples") or 720)
+    samples, end = trim_spool(state, limit)
+    inventory = collect_inventory(cfg)
+    checks, due_smart, due_lldp = collect_checks(state)
+    payload = {
+        "hostname": socket.gethostname(),
+        "environment": cfg["environment"],
+        "environment_kind": cfg.get("environment_kind") or "linux",
+        "environment_description": cfg.get("environment_description") or "",
+        "agent_version": VERSION,
+        "primary_ip": inventory.get("primary_ip") or "",
+        "inventory": inventory,
+        "samples": samples,
+        "checks": checks,
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    url = cfg["server_url"].rstrip("/") + "/api/v1/ingest"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + cfg["ingest_token"],
+        },
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=180)
+        raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError("HTTP %s: %s" % (exc.code, detail))
+    reply = {}
+    if raw:
+        try:
+            loaded = json.loads(raw.decode("utf-8"))
+            if isinstance(loaded, dict):
+                reply = loaded
+        except ValueError:
+            reply = {}
+    if reply.get("removed"):
+        if not schedule_uninstall():
+            raise RuntimeError("server removed this host, but the agent could not uninstall itself")
+        return "removed"
+    if due_smart:
+        state["smart_at"] = time.time()
+    if due_lldp:
+        state["lldp_at"] = time.time()
+    state["sent_offset"] = end
+    # File was rewritten by trim, so end is the new size and offset matches it.
+    # If trim did not rewrite, end is the previous offset plus bytes read.
+    if int(state.get("sent_offset") or 0) > 1048576:
+        with open(SPOOL_PATH, "rb") as fh:
+            fh.seek(state["sent_offset"])
+            rest = fh.read()
+        tmp = SPOOL_PATH + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(rest)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.rename(tmp, SPOOL_PATH)
+        state["sent_offset"] = 0
+    save_state(state)
+    log("pushed %d samples (%d bytes) from %s" % (len(samples), len(body), socket.gethostname()))
+    return "ok"
+
+
+def schedule_uninstall():
+    """Remove the agent, its service, config, and local samples.
+
+    systemd-run starts this outside the agent's cgroup, so stopping the
+    service does not kill the cleanup, and Restart=always does not undo it.
+    """
+    log("Insights removed this host; uninstalling the agent")
+    script = (
+        "systemctl disable --now insights-agent >/dev/null 2>&1 || true; "
+        "rm -f /usr/local/bin/insights-agent /usr/bin/insights-agent "
+        "/etc/systemd/system/insights-agent.service /etc/insights-agent/config.json; "
+        "rm -rf /var/lib/insights-agent /etc/insights-agent; "
+        "systemctl daemon-reload >/dev/null 2>&1 || true; "
+        "systemctl reset-failed insights-agent >/dev/null 2>&1 || true"
+    )
+    binary = "/usr/bin/systemd-run"
+    if not os.path.exists(binary):
+        binary = "systemd-run"
+    try:
+        proc = subprocess.Popen(
+            [binary, "--collect", "--unit=insights-agent-remove", "/bin/sh", "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        log("could not schedule uninstall: %s" % exc)
+        return False
+    # systemd-run itself returns as soon as the cleanup unit is queued.
+    # If it does not, systemctl stop is waiting for this process, so do not
+    # block here or the two will wait on each other.
+    try:
+        code = proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        return True
+    if code != 0:
+        detail = ""
+        try:
+            detail = (proc.stderr.read() or proc.stdout.read() or "").strip()
+        except Exception:
+            detail = ""
+        log("could not schedule uninstall: %s" % detail[:400])
+        return False
+    return True
+
+
+def cmd_run():
+    cfg = load_config(True)
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+    log("insights-agent %s starting, push every %ss" % (VERSION, cfg["push_interval_seconds"]))
+    last_push = 0
+    removed = False
+    with Lock():
+        state = load_state()
+        if not state.get("counters"):
+            take_sample_unlocked(cfg, state, True)
+            try:
+                removed = push_unlocked(cfg, state) == "removed"
+                last_push = time.time()
+            except Exception as exc:
+                log("initial push failed: %s" % exc)
+    if removed:
+        # The cleanup unit stops this service. Exiting first would make
+        # Restart=always start the agent again before it is disabled.
+        while not stop_requested:
+            time.sleep(1)
+        return
+    while not stop_requested:
+        sleep_for(cfg["interval_seconds"])
+        if stop_requested:
+            break
+        try:
+            with Lock():
+                state = load_state()
+                take_sample_unlocked(cfg, state, False)
+                if time.time() - last_push >= cfg["push_interval_seconds"]:
+                    removed = push_unlocked(cfg, state) == "removed"
+                    last_push = time.time()
+        except Exception as exc:
+            log("cycle failed: %s" % exc)
+        if removed:
+            while not stop_requested:
+                time.sleep(1)
+            break
+    log("stopped")
+
+
+def cmd_push():
+    cfg = load_config(True)
+    with Lock():
+        state = load_state()
+        take_sample_unlocked(cfg, state, True)
+        push_unlocked(cfg, state)
+
+
+def cmd_sample(seconds):
+    cfg = load_config(False)
+    first = read_counters(cfg)
+    time.sleep(seconds)
+    second = read_counters(cfg)
+    sample = make_sample(first, second)
+    json.dump({"inventory": collect_inventory(cfg), "sample": sample}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd == "run":
+        cmd_run()
+    elif cmd == "push":
+        cmd_push()
+    elif cmd == "sample":
+        seconds = 5
+        if len(argv) > 2:
+            seconds = max(1, int(argv[2]))
+        cmd_sample(seconds)
+    elif cmd == "inventory":
+        json.dump(collect_inventory(load_config(False)), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+    elif cmd == "version":
+        print(VERSION)
+    else:
+        sys.stderr.write("usage: insights-agent run|push|sample [seconds]|inventory|version\n")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(0)

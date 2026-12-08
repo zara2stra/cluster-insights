@@ -1,0 +1,12 @@
+{
+  "server_url": "http://10.69.2.167:8080",
+  "ingest_token": "replace-me",
+  "environment": "EE10",
+  "environment_kind": "nutanix",
+  "environment_description": "Nutanix AHV cluster EE10",
+  "interval_seconds": 60,
+  "push_interval_seconds": 1800,
+  "include_virtual_nics": false,
+  "extra_packages": [],
+  "max_spool_samples": 720
+}

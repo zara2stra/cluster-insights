@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Insights</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect fill='%23d4894c' width='16' height='16' rx='3'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/app.css?v=17">
+</head>
+<body>
+  <div id="app">
+    <aside>
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div>
+          <strong>Insights</strong>
+          <em>Environments</em>
+        </div>
+      </div>
+      <div id="tree" class="tree"></div>
+      <div class="side-foot">
+        <button id="add-env" type="button">Add environment</button>
+        <button id="add-hosts" type="button">Add hosts</button>
+        <p id="db-size"></p>
+        <p class="foot-note">Hosts sample every minute and push every 30 minutes.</p>
+      </div>
+    </aside>
+    <main>
+      <header id="topbar">
+        <div id="crumb">Insights</div>
+        <div class="spacer"></div>
+        <div class="ranges" id="ranges">
+          <button type="button" data-range="1h">1h</button>
+          <button type="button" data-range="6h">6h</button>
+          <button type="button" data-range="24h">24h</button>
+          <button type="button" data-range="7d">7d</button>
+          <button type="button" data-range="30d">30d</button>
+        </div>
+        <button id="refresh" type="button">Refresh</button>
+        <button id="admin" type="button">Admin</button>
+      </header>
+      <div id="content"></div>
+    </main>
+  </div>
+  <div id="modal" class="hidden"></div>
+  <script src="/static/chart.umd.min.js?v=17"></script>
+  <script src="/static/app.js?v=17"></script>
+</body>
+</html>
