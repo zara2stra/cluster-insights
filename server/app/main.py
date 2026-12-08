@@ -130,8 +130,10 @@ def tree():
         nic_map.setdefault(row["node_id"], []).append({"name": row["name"], "kind": row["kind"]})
     for items in nic_map.values():
         items.sort(key=lambda item: (KIND_ORDER.get(item["kind"] or "", 9), item["name"]))
+    pings = latest_pings([row["id"] for row in nodes])
     node_map: dict = {}
     for row in nodes:
+        ping = pings.get(str(row["id"]), {})
         node_map.setdefault(row["environment_id"], []).append(
             {
                 "id": row["id"],
@@ -139,6 +141,8 @@ def tree():
                 "primary_ip": row["primary_ip"],
                 "last_seen": row["last_seen"],
                 "removed": row["removed_at"] is not None,
+                "ping_ok": ping.get("ping_ok"),
+                "ping_at": ping.get("ping_at"),
                 "label": label_map.get(row["id"]),
                 "disks": disk_map.get(row["id"], []),
                 "nics": nic_map.get(row["id"], []),
@@ -185,6 +189,7 @@ def get_environment(env_id: str):
         (uid,),
     )
     latest = latest_for([row["id"] for row in rows])
+    pings = latest_pings([row["id"] for row in rows])
     annotations = fetchall(
         """
         SELECT id, key, value, updated_at FROM annotations
@@ -197,7 +202,7 @@ def get_environment(env_id: str):
         {
             "environment": env,
             "annotations": annotations,
-            "nodes": [shape_node(row, latest) for row in rows],
+            "nodes": [shape_node(row, latest, pings) for row in rows],
         }
     )
 
@@ -305,7 +310,7 @@ def get_node(node_id: str):
         (uid,),
     )
     latest = latest_for([uid])
-    shaped = shape_node(row, latest)
+    shaped = shape_node(row, latest, latest_pings([uid]))
     shaped["environment"] = {
         "id": row["environment_id"],
         "name": row["environment_name"],
@@ -881,20 +886,41 @@ def ingest(payload: dict, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def shape_node(row: dict, latest: dict) -> dict:
+def shape_node(row: dict, latest: dict, pings: dict | None = None) -> dict:
     inventory = None
     if row.get("collected_at") is not None:
         inventory = {field: row.get(field) for field in INV_FIELDS}
+    ping = (pings or {}).get(str(row["id"]), {})
     return {
         "id": row["id"],
         "hostname": row["hostname"],
         "primary_ip": row["primary_ip"],
         "last_seen": row["last_seen"],
         "removed": row.get("removed_at") is not None,
+        "ping_ok": ping.get("ping_ok"),
+        "ping_at": ping.get("ping_at"),
         "agent_version": row["agent_version"],
         "inventory": inventory,
         "latest": latest.get(str(row["id"]), {}),
     }
+
+
+def latest_pings(node_ids: list[UUID]) -> dict:
+    result = {str(node_id): {} for node_id in node_ids}
+    if not node_ids:
+        return result
+    rows = fetchall(
+        """
+        SELECT DISTINCT ON (node_id) node_id, ts, ok
+        FROM ping_results
+        WHERE node_id = ANY(%s)
+        ORDER BY node_id, ts DESC
+        """,
+        (node_ids,),
+    )
+    for row in rows:
+        result[str(row["node_id"])] = {"ping_ok": row["ok"], "ping_at": row["ts"]}
+    return result
 
 
 def latest_for(node_ids: list[UUID]) -> dict:

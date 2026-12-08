@@ -9,18 +9,18 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/app.css?v=17">
+  <link rel="stylesheet" href="/static/app.css?v=19">
 </head>
 <body>
   <div id="app">
     <aside>
-      <div class="brand">
+      <button type="button" class="brand" id="brand" aria-label="Collapse the sidebar">
         <span class="mark" aria-hidden="true"></span>
-        <div>
+        <span>
           <strong>Insights</strong>
           <em>Environments</em>
-        </div>
-      </div>
+        </span>
+      </button>
       <div id="tree" class="tree"></div>
       <div class="side-foot">
         <button id="add-env" type="button">Add environment</button>
@@ -47,7 +47,7 @@
     </main>
   </div>
   <div id="modal" class="hidden"></div>
-  <script src="/static/chart.umd.min.js?v=17"></script>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/chart.umd.min.js?v=19"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

@@ -89,12 +89,18 @@ function findNode(id) {
   return null;
 }
 
-function statusOf(lastSeen, removed) {
-  if (removed) return { cls: "removed", text: "removed" };
-  if (!lastSeen) return { cls: "wait", text: "waiting" };
-  const age = Date.now() - new Date(lastSeen).getTime();
+function statusOf(node) {
+  if (!node || node.removed) return { cls: node && node.removed ? "removed" : "wait", text: node && node.removed ? "removed" : "waiting" };
+  if (!node.last_seen) return { cls: "wait", text: "waiting" };
+  const seen = new Date(node.last_seen).getTime();
+  const age = Date.now() - seen;
   if (age < 45 * 60 * 1000) return { cls: "ok", text: "live" };
+  const pingAt = node.ping_at ? new Date(node.ping_at).getTime() : 0;
+  const pingFresh = node.ping_ok === true && Date.now() - pingAt < 30 * 60 * 1000;
+  const hostUp = pingFresh && pingAt >= seen + 45 * 60 * 1000;
+  if (hostUp && age >= 90 * 60 * 1000) return { cls: "disconnected", text: "disconnected" };
   if (age < 3 * 3600 * 1000) return { cls: "late", text: "late" };
+  if (hostUp) return { cls: "disconnected", text: "disconnected" };
   return { cls: "down", text: "down" };
 }
 
@@ -249,7 +255,7 @@ function renderSidebar() {
       (env.nodes || []).forEach(function (node) {
         const nodeOpen = !!state.open["n:" + node.id];
         const nodeHref = "#/n/" + encodeURIComponent(node.id);
-        const st = statusOf(node.last_seen, node.removed);
+        const st = statusOf(node);
         html += '<div class="node-block"><div class="node-row">';
         html += '<button type="button" class="chev" data-toggle="n:' + esc(node.id) + '" aria-label="Toggle host">' + (nodeOpen ? "▾" : "▸") + "</button>";
         html += '<a class="grow host-link ' + active(nodeHref) + '" href="' + nodeHref + '"><span class="host-name">' + esc(node.label || node.hostname) + "</span>";
@@ -550,7 +556,8 @@ function hardwareTable(nodes) {
   nodes.forEach(function (node) {
     const inv = node.inventory || {};
     const href = "#/n/" + encodeURIComponent(node.id);
-    html += "<tr><td><a href=\"" + href + "\">" + esc(node.hostname) + "</a></td>";
+    const st = statusOf(node);
+    html += "<tr><td><a href=\"" + href + "\">" + esc(node.hostname) + '</a> <span class="pill ' + st.cls + '">' + st.text + "</span></td>";
     html += "<td class=\"mono\">" + esc(ipv4List(node)) + "</td>";
     html += "<td>" + esc(inv.distro || "—") + "</td>";
     html += '<td class="mono wrap">' + esc(inv.kernel || "—") + "</td>";
@@ -596,23 +603,17 @@ async function buildNode(id, section, device) {
   const bounds = rangeBounds();
   const base = "/api/v1/nodes/" + encodeURIComponent(id) + "/series";
   const chartsOut = [];
-  const st = statusOf(node.last_seen, node.removed);
+  const st = statusOf(node);
   let html = '<div class="title-row"><h1 class="page-title">' + esc(node.hostname) + "</h1>";
   html += '<span class="pill ' + st.cls + '">' + st.text + "</span>";
   html += '<span class="title-actions">';
-  if (node.removed) {
-    html += '<button type="button" data-restore-host="' + esc(node.id) + '" data-restore-name="' + esc(node.hostname) + '" data-restore-env="' + esc(node.environment.name) + '" data-restore-kind="' + esc(node.environment.kind || "linux") + '" data-restore-address="' + esc(node.primary_ip || node.hostname) + '">Add again</button>';
-  }
+  html += reinstallButton(node, node.removed ? "Add again" : "Reinstall agent");
   html += '<button type="button" class="danger" data-remove-host="' + esc(node.id) + '" data-remove-name="' + esc(node.hostname) + '" data-remove-env="' + esc(node.environment.id) + '">Remove host</button>';
   html += "</span></div>";
   html += '<p class="subhead">' + esc(node.environment.name) + " · " + esc(ipv4List(node)) + " · last push " + esc(ago(node.last_seen));
   if (node.agent_version) html += " · agent " + esc(node.agent_version);
   html += "</p>";
-  if (node.removed) {
-    html += "<p class=\"hint\">Collection has stopped. The history is still on this page. Add again installs the agent and new samples continue here.</p>";
-  } else {
-    html += '<p class="hint">Force a push from this host with <span class="mono">ssh root@' + esc(node.primary_ip || node.hostname) + " insights-agent push</span></p>";
-  }
+  html += "<p class=\"hint\">" + agentHint(node, st) + "</p>";
 
   if (section === "overview") {
     html += overviewFacts(node, inv, latest);
@@ -1423,8 +1424,26 @@ function openRemoveHost(id, name, envId) {
   );
 }
 
+function reinstallButton(node, label) {
+  return '<button type="button" data-restore-host="' + esc(node.id) + '" data-restore-name="' + esc(node.hostname) + '" data-restore-env="' + esc(node.environment.name) + '" data-restore-kind="' + esc(node.environment.kind || "linux") + '" data-restore-address="' + esc(node.primary_ip || node.hostname) + '" data-restore-mode="' + (node.removed ? "again" : "reinstall") + '">' + esc(label) + "</button>";
+}
+
+function agentHint(node, st) {
+  if (node.removed) {
+    return "Collection has stopped. The history is still on this page. Add again installs the agent and new samples continue here.";
+  }
+  if (st.text === "disconnected") {
+    return "This machine answers ping, but the agent has not pushed since " + ago(node.last_seen) + ". An upgrade or a reinstall removes the agent. Reinstall agent puts it back on this page.";
+  }
+  if (st.text === "down") {
+    return "The agent has not pushed since " + ago(node.last_seen) + ", and the last ping did not answer. If this machine was upgraded or reinstalled, Reinstall agent puts it back on this page.";
+  }
+  return 'The agent pushes every 30 minutes. After an upgrade or a reinstall it is gone: Reinstall agent puts it back on this page. To send what it has already collected, run <span class="mono">ssh root@' + esc(node.primary_ip || node.hostname) + " insights-agent push</span>";
+}
+
 function openAddHosts(preset) {
   const restoring = !!(preset && preset.nodeId);
+  const reinstall = restoring && preset.mode === "reinstall";
   const names = (state.tree || []).map(function (env) {
     return '<option value="' + esc(env.name) + '"></option>';
   }).join("");
@@ -1432,16 +1451,22 @@ function openAddHosts(preset) {
     ? '<input name="environment" value="' + esc(preset.environment) + '" readonly>'
     : '<input name="environment" list="env-names" placeholder="Environment, for example EE10" required maxlength="64" autocomplete="off"><datalist id="env-names">' + names + "</datalist>";
   const hostField = restoring
-    ? '<input name="hosts" value="' + esc(preset.address) + '" readonly>'
+    ? '<input name="hosts" value="' + esc(preset.address) + '" required maxlength="80" autocomplete="off">'
     : '<textarea name="hosts" rows="5" placeholder="One host per line&#10;10.69.0.102&#10;nutanix@10.69.1.104" required></textarea>';
   const extra = restoring
     ? ""
     : '<select name="kind"><option>nutanix</option><option>openstack</option><option>linux</option><option>other</option></select><input name="description" placeholder="Description, optional" maxlength="2000" autocomplete="off">';
+  const title = reinstall ? "Reinstall agent" : (restoring ? "Add again" : "Add hosts");
+  const intro = reinstall
+    ? "Installs the agent on this machine again. Use this after an upgrade or a reinstall removed it. The history on this page stays."
+    : (restoring
+      ? "Installs the agent again. The history already on this page stays, and collection continues here."
+      : "Installs the agent over SSH, the same way the command line does. The password is used for this install and is not saved.");
   const hint = restoring
-    ? "The password is used for this install and is not saved. New samples continue on this same page."
+    ? "Change the address if the machine came back on a new one. The password is used for this install and is not saved. New samples continue on this same page."
     : "A line can name its own user, such as nutanix@10.69.1.104. The other lines use the user above. Kind and description apply when the environment is new.";
   openModal(
-    '<form class="dialog stack-form" id="hosts-form"><h2>' + (restoring ? "Add again" : "Add hosts") + '</h2><p class="muted">' + (restoring ? "Installs the agent again. The history already on this page stays, and collection continues here." : "Installs the agent over SSH, the same way the command line does. The password is used for this install and is not saved.") + "</p>" + envField + extra + '<input name="user" value="root" placeholder="SSH user" required maxlength="32" autocomplete="off"><input name="password" type="password" placeholder="SSH password" required autocomplete="off">' + hostField + '<p class="hint">' + hint + '</p><div id="host-result"></div><div class="row"><button type="button" id="hosts-cancel">Cancel</button><button class="primary" type="submit" id="hosts-submit">Install</button></div></form>',
+    '<form class="dialog stack-form" id="hosts-form"><h2>' + title + '</h2><p class="muted">' + intro + "</p>" + envField + extra + '<input name="user" value="root" placeholder="SSH user" required maxlength="32" autocomplete="off"><input name="password" type="password" placeholder="SSH password" required autocomplete="off">' + hostField + '<p class="hint">' + hint + '</p><div id="host-result"></div><div class="row"><button type="button" id="hosts-cancel">Cancel</button><button class="primary" type="submit" id="hosts-submit">Install</button></div></form>',
     function (modal) {
       modal.querySelector("#hosts-cancel").onclick = closeModal;
       modal.querySelector("#hosts-form").onsubmit = async function (ev) {
@@ -1514,6 +1539,10 @@ function openAddEnv() {
 }
 
 function bind() {
+  document.getElementById("brand").addEventListener("click", function () {
+    state.open = {};
+    renderSidebar();
+  });
   document.getElementById("tree").addEventListener("click", function (ev) {
     const button = ev.target.closest("[data-toggle]");
     if (!button) return;
@@ -1580,6 +1609,7 @@ function bind() {
         environment: restore.getAttribute("data-restore-env"),
         kind: restore.getAttribute("data-restore-kind") || "linux",
         address: restore.getAttribute("data-restore-address"),
+        mode: restore.getAttribute("data-restore-mode") || "again",
       };
       ensureAdmin().then(function (ok) {
         if (ok) openAddHosts(preset);

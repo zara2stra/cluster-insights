@@ -39,7 +39,14 @@ aside {
   display: flex;
   gap: 12px;
   align-items: center;
+  width: 100%;
+  margin: 0;
   padding: 18px 16px 12px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  text-align: left;
+  color: inherit;
 }
 .mark {
   width: 16px;
@@ -61,6 +68,7 @@ aside {
 .side-foot button { width: 100%; }
 #add-hosts { margin-top: 8px; }
 button:hover { border-color: #6d7d92; }
+button.brand:hover { border-color: transparent; background: #182029; }
 button.primary { background: var(--copper); color: var(--copper-ink); border-color: var(--copper); font-weight: 600; }
 button.danger { color: #e7b4b8; border-color: #6a454c; background: transparent; }
 .title-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
@@ -132,7 +140,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   font-size: 13px;
   min-width: 0;
   line-height: 1.3;
+  overflow-wrap: anywhere;
 }
+.hosts-list .host-link .pill { flex: none; }
 .group-name { color: var(--muted); font-size: 13px; }
 .node-block { margin: 2px 0 6px; }
 .child { margin-left: 18px; }
@@ -226,6 +236,7 @@ td a { text-decoration: none; border-bottom: 1px solid rgba(212, 137, 76, 0.45);
 .pill.ok { background: var(--ok-bg); color: var(--ok); }
 .pill.late { background: var(--late-bg); color: var(--late); }
 .pill.down { background: var(--down-bg); color: var(--down); }
+.pill.disconnected { background: #16343a; color: var(--teal); }
 .pill.removed { background: #2a3038; color: #c5ced8; }
 .sub .pill { margin-left: 8px; vertical-align: middle; }
 details.note { margin: 14px 0; }

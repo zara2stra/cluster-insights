@@ -92,7 +92,7 @@ def deploy_many(payload, url: str) -> list[dict]:
     node_id = str(payload.get("node_id") or "").strip()
     if node_id:
         if len(targets) != 1:
-            raise ValueError("add one preserved host at a time")
+            raise ValueError("reinstall one host at a time")
         assert_preserved(node_id, environment)
     missing = [path.name for path, _remote in AGENT_FILES if not path.is_file()]
     if missing:
@@ -261,7 +261,7 @@ def install_command(url, token, environment, kind, description, root: bool) -> s
 
 
 def assert_preserved(node_id: str, environment: str):
-    """The host is still in the database with its history, and collection is stopped."""
+    """The host is still in the database, so a reinstall continues this page."""
     from uuid import UUID
 
     from .db import fetchone
@@ -272,7 +272,7 @@ def assert_preserved(node_id: str, environment: str):
         raise ValueError("invalid host") from None
     row = fetchone(
         """
-        SELECT n.removed_at, e.name AS environment_name
+        SELECT e.name AS environment_name
         FROM nodes n
         JOIN environments e ON e.id = n.environment_id
         WHERE n.id = %s
@@ -283,13 +283,11 @@ def assert_preserved(node_id: str, environment: str):
         raise ValueError("this host was removed completely, so there is no page to continue")
     if row["environment_name"] != environment:
         raise ValueError("this host belongs to %s" % row["environment_name"])
-    if row["removed_at"] is None:
-        raise ValueError("this host is already active")
     return uid
 
 
 def resume_preserved(node_id: str, environment: str, remote_hostname: str) -> None:
-    """Clear the removal and keep this page, even if the machine's hostname changed."""
+    """Keep this page after the agent is installed again, even if the hostname changed."""
     from uuid import UUID
 
     from .db import tx
