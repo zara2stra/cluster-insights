@@ -69,6 +69,26 @@ aside {
 #add-hosts { margin-top: 8px; }
 button:hover { border-color: #6d7d92; }
 button.brand:hover { border-color: transparent; background: #182029; }
+button.stat {
+  display: block;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+button.stat[aria-pressed="true"],
+button.stat:hover { border-color: var(--copper); }
+.pager { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 14px; }
+.pager button {
+  background: #243041;
+  border: 1px solid #3c4a5e;
+  border-radius: 7px;
+  padding: 6px 10px;
+  min-width: 36px;
+}
+.pager button.on { background: var(--copper); color: var(--copper-ink); border-color: var(--copper); }
+.pager button:disabled { opacity: 0.4; cursor: default; }
+.pager-gap { color: var(--muted); padding: 0 2px; }
 button.primary { background: var(--copper); color: var(--copper-ink); border-color: var(--copper); font-weight: 600; }
 button.danger { color: #e7b4b8; border-color: #6a454c; background: transparent; }
 .title-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }

@@ -336,26 +336,55 @@ def alert_target(node_id: UUID, kind: str, key: str) -> str:
     return "#/n/%s" % node_id
 
 
+ALERT_PAGE = 100
+
+
 @app.get("/api/v1/environments/{env_id}/alerts")
-def list_alerts(env_id: str):
+def list_alerts(env_id: str, status: str = "open", page: int = 1):
     uid = parse_uuid(env_id)
     if not fetchone("SELECT id FROM environments WHERE id = %s", (uid,)):
         raise HTTPException(status_code=404, detail="environment not found")
+    if status not in ("open", "acknowledged"):
+        raise HTTPException(status_code=400, detail="status must be open or acknowledged")
+    counts = {
+        row["status"]: int(row["n"])
+        for row in fetchall(
+            """
+            SELECT status, count(*) AS n
+            FROM alerts
+            WHERE environment_id = %s
+            GROUP BY status
+            """,
+            (uid,),
+        )
+    }
+    total = counts.get(status, 0)
+    pages = (total + ALERT_PAGE - 1) // ALERT_PAGE if total else 1
+    if page < 1:
+        page = 1
+    if page > pages:
+        page = pages
     rows = fetchall(
         """
         SELECT a.id, a.kind, a.alert_key, a.title, a.detail, a.status, a.active,
                a.opened_at, a.acked_at, a.updated_at, n.id AS node_id, n.hostname
         FROM alerts a
         JOIN nodes n ON n.id = a.node_id
-        WHERE a.environment_id = %s
-        ORDER BY (a.status = 'open') DESC, a.updated_at DESC
-        LIMIT 500
+        WHERE a.environment_id = %s AND a.status = %s
+        ORDER BY a.updated_at DESC, a.id DESC
+        LIMIT %s OFFSET %s
         """,
-        (uid,),
+        (uid, status, ALERT_PAGE, (page - 1) * ALERT_PAGE),
     )
     for row in rows:
         row["href"] = alert_target(row["node_id"], row["kind"], row["alert_key"])
-    return clean({"alerts": rows})
+    return clean({
+        "open": counts.get("open", 0),
+        "acknowledged": counts.get("acknowledged", 0),
+        "page": page,
+        "pages": pages,
+        "alerts": rows,
+    })
 
 
 @app.post("/api/v1/alerts/{alert_id}/ack")
@@ -367,7 +396,7 @@ def ack_alert(alert_id: str, request: Request):
         UPDATE alerts
         SET status = 'acknowledged', acked_at = now(), updated_at = now(),
             acked_value = last_value
-        WHERE id = %s
+        WHERE id = %s AND status = 'open'
         RETURNING id, status
         """,
         (uid,),
@@ -375,6 +404,28 @@ def ack_alert(alert_id: str, request: Request):
     if not row:
         raise HTTPException(status_code=404, detail="alert not found")
     return clean(row)
+
+
+@app.post("/api/v1/environments/{env_id}/alerts/ack")
+def ack_environment_alerts(env_id: str, request: Request):
+    """Acknowledge every open alert in this environment."""
+    require_admin(request)
+    uid = parse_uuid(env_id)
+    if not fetchone("SELECT id FROM environments WHERE id = %s", (uid,)):
+        raise HTTPException(status_code=404, detail="environment not found")
+    with tx() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE alerts
+                SET status = 'acknowledged', acked_at = now(), updated_at = now(),
+                    acked_value = last_value
+                WHERE environment_id = %s AND status = 'open'
+                """,
+                (uid,),
+            )
+            count = cur.rowcount
+    return {"ok": True, "acknowledged": count}
 
 
 @app.get("/api/v1/nodes/{node_id}/pings")

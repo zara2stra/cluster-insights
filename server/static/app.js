@@ -19,6 +19,8 @@ const state = {
   range: sessionStorage.getItem("insights_range") || "6h",
   admin: false,
   open: {},
+  alertViews: {},
+  alertPages: {},
   treeReady: false,
   tree: [],
   cpu: "all",
@@ -1242,16 +1244,48 @@ async function buildVms(id) {
   return { html: html, crumb: env.name + " / VMs", charts: [], spanMs: 0 };
 }
 
+function alertStat(envId, label, value, view, current) {
+  const pressed = view === current;
+  return '<button type="button" class="stat" data-alert-env="' + esc(envId) + '" data-alert-view="' + view + '" aria-pressed="' + (pressed ? "true" : "false") + '"><span>' + esc(label) + "</span><strong>" + esc(String(value)) + "</strong></button>";
+}
+
+function alertPager(envId, page, pages) {
+  if (!pages || pages < 2) return "";
+  let html = '<div class="pager">';
+  html += '<button type="button" data-alert-env="' + esc(envId) + '" data-alert-page="' + (page - 1) + '"' + (page <= 1 ? " disabled" : "") + ">Previous</button>";
+  let previous = 0;
+  for (let n = 1; n <= pages; n++) {
+    if (n !== 1 && n !== pages && Math.abs(n - page) > 2) continue;
+    if (previous && n - previous > 1) html += '<span class="pager-gap">…</span>';
+    html += '<button type="button" class="pager-num' + (n === page ? " on" : "") + '" data-alert-env="' + esc(envId) + '" data-alert-page="' + n + '" aria-current="' + (n === page ? "page" : "false") + '">' + n + "</button>";
+    previous = n;
+  }
+  html += '<button type="button" data-alert-env="' + esc(envId) + '" data-alert-page="' + (page + 1) + '"' + (page >= pages ? " disabled" : "") + ">Next</button>";
+  html += "</div>";
+  return html;
+}
+
 async function buildAlerts(id) {
   const env = findEnv(id);
-  const data = await api("/api/v1/environments/" + encodeURIComponent(id) + "/alerts");
+  const view = state.alertViews[id] === "acknowledged" ? "acknowledged" : "open";
+  const requested = state.alertPages[id + ":" + view] || 1;
+  const data = await api("/api/v1/environments/" + encodeURIComponent(id) + "/alerts?status=" + encodeURIComponent(view) + "&page=" + encodeURIComponent(requested));
   const alerts = data.alerts || [];
-  const open = alerts.filter(function (item) { return item.status === "open"; }).length;
-  let html = '<div class="title-row"><h1 class="page-title">' + esc(env ? env.name : "Alerts") + '</h1><span class="pill">Alerts</span></div>';
-  html += '<p class="subhead">Ping failures, SMART error increases, new IPMI events, and NIC error increases. Acknowledge marks an alert so it is no longer open. A later increase, or a problem that went away and came back, opens it again.</p>';
-  html += '<div class="stats">' + stat("Open", String(open)) + stat("Acknowledged", String(alerts.length - open)) + "</div>";
+  const open = data.open == null ? alerts.length : data.open;
+  const acknowledged = data.acknowledged == null ? 0 : data.acknowledged;
+  const page = data.page || requested;
+  const pages = data.pages || 1;
+  state.alertPages[id + ":" + view] = page;
+  let html = '<div class="title-row"><h1 class="page-title">' + esc(env ? env.name : "Alerts") + '</h1><span class="pill">Alerts</span>';
+  if (view === "open" && open) {
+    html += '<span class="title-actions"><button type="button" data-ack-all="' + esc(id) + '">Acknowledge all</button></span>';
+  }
+  html += "</div>";
+  html += '<p class="subhead">Ping failures, disk faults, new IPMI events, NIC error increases, and boot-riser faults. The list is newest first, 100 at a time. Acknowledge marks an alert so it is no longer open. Acknowledge all does that for every open alert here, including other pages. A later increase, or a problem that went away and came back, opens it again.</p>';
+  html += '<div class="stats">' + alertStat(id, "Open", open, "open", view) + alertStat(id, "Acknowledged", acknowledged, "acknowledged", view) + "</div>";
+  html += alertPager(id, page, pages);
   html += '<div class="panel table-wrap" style="margin-top:16px"><table><thead><tr><th>When</th><th>Host</th><th>Alert</th><th>Status</th><th></th></tr></thead><tbody>';
-  if (!alerts.length) html += '<tr><td colspan="5">No alerts.</td></tr>';
+  if (!alerts.length) html += '<tr><td colspan="5">' + (view === "open" ? "No open alerts." : "No acknowledged alerts.") + "</td></tr>";
   alerts.forEach(function (item) {
     const cls = item.status === "open" ? "down" : "removed";
     html += "<tr><td>" + esc(ago(item.updated_at)) + '</td><td><a href="' + esc(item.href) + '">' + esc(item.hostname) + "</a></td><td>" + esc(item.title);
@@ -1261,6 +1295,7 @@ async function buildAlerts(id) {
     html += "</td></tr>";
   });
   html += "</tbody></table></div>";
+  html += alertPager(id, page, pages);
   return { html: html, crumb: (env ? env.name : "Environment") + " / Alerts", charts: [], spanMs: 0 };
 }
 
@@ -1623,6 +1658,37 @@ function bind() {
       const envId = remove.getAttribute("data-remove-env");
       ensureAdmin().then(function (ok) {
         if (ok) openRemoveHost(id, name, envId);
+      });
+      return;
+    }
+    const pageButton = ev.target.closest("[data-alert-page]");
+    if (pageButton && !pageButton.disabled) {
+      const envId = pageButton.getAttribute("data-alert-env");
+      const view = state.alertViews[envId] === "acknowledged" ? "acknowledged" : "open";
+      const next = parseInt(pageButton.getAttribute("data-alert-page"), 10);
+      if (next >= 1) state.alertPages[envId + ":" + view] = next;
+      renderContent();
+      return;
+    }
+    const viewButton = ev.target.closest("[data-alert-view]");
+    if (viewButton) {
+      state.alertViews[viewButton.getAttribute("data-alert-env")] = viewButton.getAttribute("data-alert-view");
+      renderContent();
+      return;
+    }
+    const ackAll = ev.target.closest("[data-ack-all]");
+    if (ackAll) {
+      const envId = ackAll.getAttribute("data-ack-all");
+      ensureAdmin().then(async function (ok) {
+        if (!ok) return;
+        ackAll.disabled = true;
+        try {
+          await api("/api/v1/environments/" + encodeURIComponent(envId) + "/alerts/ack", { method: "POST", admin: true });
+          await refresh();
+        } catch (err) {
+          ackAll.disabled = false;
+          alert(err.message);
+        }
       });
       return;
     }
