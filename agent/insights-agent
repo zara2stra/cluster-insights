@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 STATE_DIR = "/var/lib/insights-agent"
 CONFIG_PATH = os.environ.get("INSIGHTS_AGENT_CONFIG", "/etc/insights-agent/config.json")
 SPOOL_PATH = os.path.join(STATE_DIR, "spool.jsonl")
@@ -112,6 +112,42 @@ def load_config(required):
         if missing:
             raise SystemExit("config missing %s" % ", ".join(missing))
     return cfg
+
+
+def clamp_interval(value, low, high, default):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if number < low:
+        return low
+    if number > high:
+        return high
+    return number
+
+
+def apply_schedule(cfg, state, schedule):
+    """Take collection intervals from the server. Missing keys keep the current ones."""
+    if not isinstance(schedule, dict):
+        return
+    cfg["interval_seconds"] = clamp_interval(
+        schedule.get("interval_seconds", cfg["interval_seconds"]), 10, 3600, cfg["interval_seconds"]
+    )
+    cfg["push_interval_seconds"] = clamp_interval(
+        schedule.get("push_interval_seconds", cfg["push_interval_seconds"]), 30, 86400, cfg["push_interval_seconds"]
+    )
+    state["interval_seconds"] = cfg["interval_seconds"]
+    state["push_interval_seconds"] = cfg["push_interval_seconds"]
+    state["smart_seconds"] = clamp_interval(schedule.get("smart_seconds", state.get("smart_seconds")), 300, 604800, 3600)
+    state["nic_seconds"] = clamp_interval(schedule.get("nic_seconds", state.get("nic_seconds")), 60, 86400, 1800)
+    state["lldp_seconds"] = clamp_interval(schedule.get("lldp_seconds", state.get("lldp_seconds")), 3600, 604800, 86400)
+
+
+def adopt_schedule(cfg, state):
+    """Keep the last schedule the server sent, including across a restart."""
+    if not any(key in state for key in ("interval_seconds", "push_interval_seconds", "smart_seconds", "nic_seconds", "lldp_seconds")):
+        return
+    apply_schedule(cfg, state, state)
 
 
 def load_state():
@@ -1795,9 +1831,16 @@ def read_mvcli(binary, deadline):
 
 def collect_checks(state):
     now = time.time()
-    due_smart = now - float(state.get("smart_at") or 0) >= 3600
-    due_lldp = now - float(state.get("lldp_at") or 0) >= 86400
-    checks = {"ipmi": read_ipmi_sel(), "ethtool": read_ethtool_stats(), "bonds": read_bonds()}
+    smart_seconds = clamp_interval(state.get("smart_seconds"), 300, 604800, 3600)
+    lldp_seconds = clamp_interval(state.get("lldp_seconds"), 3600, 604800, 86400)
+    nic_seconds = clamp_interval(state.get("nic_seconds"), 60, 86400, 1800)
+    due_smart = now - float(state.get("smart_at") or 0) >= smart_seconds
+    due_lldp = now - float(state.get("lldp_at") or 0) >= lldp_seconds
+    due_nic = now - float(state.get("nic_at") or 0) >= nic_seconds
+    checks = {"bonds": read_bonds()}
+    if due_nic:
+        checks["ipmi"] = read_ipmi_sel()
+        checks["ethtool"] = read_ethtool_stats()
     if due_smart:
         checks["smart"] = read_smart_reports()
         marvell = read_marvell()
@@ -1805,14 +1848,14 @@ def collect_checks(state):
             checks["marvell"] = marvell
     if due_lldp:
         checks["lldp"] = read_lldp()
-    return checks, due_smart, due_lldp
+    return checks, due_smart, due_lldp, due_nic
 
 
 def push_unlocked(cfg, state):
     limit = int(cfg.get("max_spool_samples") or 720)
     samples, end = trim_spool(state, limit)
     inventory = collect_inventory(cfg)
-    checks, due_smart, due_lldp = collect_checks(state)
+    checks, due_smart, due_lldp, due_nic = collect_checks(state)
     payload = {
         "hostname": socket.gethostname(),
         "environment": cfg["environment"],
@@ -1852,10 +1895,13 @@ def push_unlocked(cfg, state):
         if not schedule_uninstall():
             raise RuntimeError("server removed this host, but the agent could not uninstall itself")
         return "removed"
+    apply_schedule(cfg, state, reply.get("schedule"))
     if due_smart:
         state["smart_at"] = time.time()
     if due_lldp:
         state["lldp_at"] = time.time()
+    if due_nic:
+        state["nic_at"] = time.time()
     state["sent_offset"] = end
     # File was rewritten by trim, so end is the new size and offset matches it.
     # If trim did not rewrite, end is the previous offset plus bytes read.
@@ -1931,6 +1977,7 @@ def cmd_run():
     removed = False
     with Lock():
         state = load_state()
+        adopt_schedule(cfg, state)
         if not state.get("counters"):
             take_sample_unlocked(cfg, state, True)
             try:
@@ -1951,6 +1998,7 @@ def cmd_run():
         try:
             with Lock():
                 state = load_state()
+                adopt_schedule(cfg, state)
                 take_sample_unlocked(cfg, state, False)
                 if time.time() - last_push >= cfg["push_interval_seconds"]:
                     removed = push_unlocked(cfg, state) == "removed"

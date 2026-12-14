@@ -21,6 +21,8 @@ const state = {
   open: {},
   alertViews: {},
   alertPages: {},
+  policy: null,
+  alertNotice: "",
   treeReady: false,
   tree: [],
   cpu: "all",
@@ -60,6 +62,7 @@ async function api(path, opts) {
 
 function parseRoute() {
   const parts = (location.hash.replace(/^#/, "") || "/").split("/").filter(Boolean);
+  if (parts[0] === "alerting") return { page: "alerting" };
   if (parts[0] === "e" && parts[1]) {
     var page = "env";
     if (parts[2] === "vms") page = "vms";
@@ -91,19 +94,58 @@ function findNode(id) {
   return null;
 }
 
+function policyRule(id) {
+  const groups = (state.policy && state.policy.groups) || [];
+  for (let i = 0; i < groups.length; i++) {
+    const rules = groups[i].rules || [];
+    for (let j = 0; j < rules.length; j++) {
+      if (rules[j].id === id) return rules[j];
+    }
+  }
+  return null;
+}
+
+function policyOn(id) {
+  const rule = policyRule(id);
+  if (!rule) return true;
+  return rule.enabled !== false;
+}
+
+function policyNumber(id, key, fallback) {
+  const rule = policyRule(id);
+  const fields = (rule && rule.fields) || [];
+  for (let i = 0; i < fields.length; i++) {
+    if (fields[i].key === key && fields[i].value != null && fields[i].value !== "") return Number(fields[i].value);
+  }
+  return fallback;
+}
+
 function statusOf(node) {
   if (!node || node.removed) return { cls: node && node.removed ? "removed" : "wait", text: node && node.removed ? "removed" : "waiting" };
   if (!node.last_seen) return { cls: "wait", text: "waiting" };
   const seen = new Date(node.last_seen).getTime();
   const age = Date.now() - seen;
-  if (age < 45 * 60 * 1000) return { cls: "ok", text: "live" };
+  const lateOn = policyOn("host.late");
+  const goneOn = policyOn("host.disconnected");
+  const downOn = policyOn("host.down");
+  const lateMin = policyNumber("host.late", "minutes", 45);
+  const goneMin = policyNumber("host.disconnected", "minutes", 90);
+  const downMin = policyNumber("host.down", "minutes", 180);
+  if (!lateOn && !goneOn && !downOn) return { cls: "ok", text: "live" };
+  let liveMin = 0;
+  if (lateOn) liveMin = lateMin;
+  if (goneOn && (!liveMin || goneMin < liveMin)) liveMin = goneMin;
+  if (downOn && (!liveMin || downMin < liveMin)) liveMin = downMin;
+  if (age < liveMin * 60 * 1000) return { cls: "ok", text: "live" };
   const pingAt = node.ping_at ? new Date(node.ping_at).getTime() : 0;
-  const pingFresh = node.ping_ok === true && Date.now() - pingAt < 30 * 60 * 1000;
-  const hostUp = pingFresh && pingAt >= seen + 45 * 60 * 1000;
-  if (hostUp && age >= 90 * 60 * 1000) return { cls: "disconnected", text: "disconnected" };
-  if (age < 3 * 3600 * 1000) return { cls: "late", text: "late" };
-  if (hostUp) return { cls: "disconnected", text: "disconnected" };
-  return { cls: "down", text: "down" };
+  const pingSec = policyNumber("ping.down", "interval_seconds", 600);
+  const freshMs = Math.max(30 * 60 * 1000, pingSec * 2 * 1000);
+  const pingFresh = node.ping_ok === true && Date.now() - pingAt < freshMs;
+  const hostUp = pingFresh && pingAt >= seen + (lateOn ? lateMin : liveMin) * 60 * 1000;
+  if (goneOn && hostUp && age >= goneMin * 60 * 1000) return { cls: "disconnected", text: "disconnected" };
+  if (downOn && !hostUp && age >= downMin * 60 * 1000) return { cls: "down", text: "down" };
+  if (lateOn && age >= lateMin * 60 * 1000) return { cls: "late", text: "late" };
+  return { cls: "ok", text: "live" };
 }
 
 function ago(ts) {
@@ -289,6 +331,7 @@ function renderSidebar() {
   if (!state.tree.length) html = '<p class="foot-note">No environments yet.</p>';
   document.getElementById("tree").innerHTML = html;
   document.getElementById("db-size").textContent = state.dbSize ? "Database " + state.dbSize : "";
+  markAlerting();
 }
 
 function link(href, label) {
@@ -310,6 +353,11 @@ function group(key, label, names, hrefFor, first) {
     });
   }
   return html;
+}
+
+function markAlerting() {
+  const button = document.getElementById("alerting");
+  if (button) button.classList.toggle("on", parseRoute().page === "alerting");
 }
 
 function markRange() {
@@ -1299,6 +1347,64 @@ async function buildAlerts(id) {
   return { html: html, crumb: (env ? env.name : "Environment") + " / Alerts", charts: [], spanMs: 0 };
 }
 
+function collectAlertRules(form) {
+  const rules = [];
+  form.querySelectorAll(".rule").forEach(function (block) {
+    const values = {};
+    block.querySelectorAll("[data-field]").forEach(function (input) {
+      values[input.getAttribute("data-field")] = Number(input.value);
+    });
+    const box = block.querySelector("[data-enabled]");
+    rules.push({
+      id: block.getAttribute("data-rule"),
+      enabled: !!(box && box.checked),
+      values: values,
+    });
+  });
+  return rules;
+}
+
+async function loadPolicy() {
+  try {
+    state.policy = await api("/api/v1/alert-settings");
+  } catch (err) {
+    if (!state.policy) state.policy = { groups: [] };
+  }
+}
+
+async function buildAlerting() {
+  if (!state.policy) await loadPolicy();
+  const groups = (state.policy && state.policy.groups) || [];
+  let html = '<div class="title-row"><h1 class="page-title">Alerting</h1><span class="title-actions">';
+  html += '<button type="button" id="alert-reset">Restore defaults</button>';
+  html += '<button class="primary" type="submit" form="alert-form">Save</button></span></div>';
+  html += '<p class="subhead">Every alert Insights can open is listed here. Turn one off to stop new alerts of that kind. One that is already open stays until you acknowledge it. Save and Restore defaults need the admin token. A new kind of alert is added on this page together with the check that opens it.</p>';
+  if (state.alertNotice) {
+    html += '<p class="note">' + esc(state.alertNotice) + "</p>";
+    state.alertNotice = "";
+  }
+  html += '<form id="alert-form" data-form="alerting">';
+  groups.forEach(function (group) {
+    html += '<section class="panel rule-group"><h2>' + esc(group.title) + "</h2>";
+    if (group.note) html += '<p class="note">' + esc(group.note) + "</p>";
+    (group.rules || []).forEach(function (rule) {
+      html += '<div class="rule" data-rule="' + esc(rule.id) + '">';
+      html += '<label class="rule-enable"><input type="checkbox" data-enabled' + (rule.enabled ? " checked" : "") + "> <span>" + esc(rule.title) + "</span></label>";
+      html += '<p class="note">' + esc(rule.detail) + "</p>";
+      (rule.fields || []).forEach(function (field) {
+        html += '<label class="rule-field">' + esc(field.label);
+        if (field.unit) html += ' <span class="muted">(' + esc(field.unit) + ")</span>";
+        html += '<input data-field="' + esc(field.key) + '" type="number" min="' + esc(field.min) + '" max="' + esc(field.max) + '" value="' + esc(field.value) + '"></label>';
+      });
+      html += "</div>";
+    });
+    html += "</section>";
+  });
+  if (!groups.length) html += '<p class="note">Alerting setup could not be loaded.</p>';
+  html += "</form>";
+  return { html: html, crumb: "Alerting", charts: [], spanMs: 0 };
+}
+
 async function renderContent() {
   const seq = ++state.seq;
   clearCharts();
@@ -1315,6 +1421,8 @@ async function renderContent() {
       view = await buildVms(route.id);
     } else if (route.page === "alerts") {
       view = await buildAlerts(route.id);
+    } else if (route.page === "alerting") {
+      view = await buildAlerting();
     } else {
       view = await buildNode(route.id, route.section, route.device);
     }
@@ -1342,7 +1450,9 @@ async function reloadTree() {
 }
 
 async function refresh() {
+  await loadPolicy();
   await reloadTree();
+  if (parseRoute().page === "alerting" && document.getElementById("alert-form")) return;
   await renderContent();
 }
 
@@ -1605,6 +1715,9 @@ function bind() {
       if (ok) openAddHosts();
     });
   });
+  document.getElementById("alerting").addEventListener("click", function () {
+    location.hash = "#/alerting";
+  });
   document.getElementById("content").addEventListener("submit", async function (ev) {
     const form = ev.target.closest("form");
     if (!form) return;
@@ -1627,6 +1740,18 @@ function bind() {
           admin: true,
           body: { description: form.description.value, kind: form.kind.value },
         });
+      } else if (form.dataset.form === "alerting") {
+        const ok = await ensureAdmin();
+        if (!ok) return;
+        state.policy = await api("/api/v1/alert-settings", {
+          method: "PUT",
+          admin: true,
+          body: { rules: collectAlertRules(form) },
+        });
+        state.alertNotice = "Saved.";
+        await renderContent();
+        renderSidebar();
+        return;
       } else {
         return;
       }
@@ -1658,6 +1783,23 @@ function bind() {
       const envId = remove.getAttribute("data-remove-env");
       ensureAdmin().then(function (ok) {
         if (ok) openRemoveHost(id, name, envId);
+      });
+      return;
+    }
+    const resetAlerts = ev.target.closest("#alert-reset");
+    if (resetAlerts) {
+      ensureAdmin().then(async function (ok) {
+        if (!ok) return;
+        resetAlerts.disabled = true;
+        try {
+          state.policy = await api("/api/v1/alert-settings", { method: "DELETE", admin: true });
+          state.alertNotice = "Restored the defaults.";
+          await renderContent();
+          renderSidebar();
+        } catch (err) {
+          resetAlerts.disabled = false;
+          alert(err.message);
+        }
       });
       return;
     }
@@ -1750,6 +1892,7 @@ async function boot() {
   }
   markAdmin();
   try {
+    await loadPolicy();
     await reloadTree();
   } catch (err) {
     document.getElementById("content").innerHTML = '<div class="banner">' + esc(err.message) + "</div>";

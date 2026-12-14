@@ -66,7 +66,14 @@ aside {
   padding: 7px 10px;
 }
 .side-foot button { width: 100%; }
-#add-hosts { margin-top: 8px; }
+#alerting, #add-hosts { margin-top: 8px; }
+.rule-group { margin-top: 16px; }
+.rule-group h2 { margin: 0 0 6px; font-size: 16px; }
+.rule { padding: 12px 0; border-top: 1px solid var(--line); }
+.rule-enable { display: flex; gap: 8px; align-items: flex-start; font-weight: 600; }
+.rule-enable input { width: auto; margin-top: 3px; }
+.rule-field { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; color: var(--muted); font-size: 13px; }
+.rule-field input { width: 8rem; color: var(--text); }
 button:hover { border-color: #6d7d92; }
 button.brand:hover { border-color: transparent; background: #182029; }
 button.stat {

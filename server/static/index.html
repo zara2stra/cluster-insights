@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/app.css?v=21">
+  <link rel="stylesheet" href="/static/app.css?v=22">
 </head>
 <body>
   <div id="app">
@@ -23,10 +23,11 @@
       </button>
       <div id="tree" class="tree"></div>
       <div class="side-foot">
+        <button id="alerting" type="button">Alerting</button>
         <button id="add-env" type="button">Add environment</button>
         <button id="add-hosts" type="button">Add hosts</button>
         <p id="db-size"></p>
-        <p class="foot-note">Hosts sample every minute and push every 30 minutes.</p>
+        <p class="foot-note">How often hosts are checked is set in Alerting.</p>
       </div>
     </aside>
     <main>
@@ -47,7 +48,7 @@
     </main>
   </div>
   <div id="modal" class="hidden"></div>
-  <script src="/static/chart.umd.min.js?v=21"></script>
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/chart.umd.min.js?v=22"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

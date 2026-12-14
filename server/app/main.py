@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .alert_rules import catalog, reset_rules, save_rules
 from .checks import parse_bond_show, parse_lldpctl, parse_nvme_log
 from .deploy import deploy_many, public_url
 from .db import clean, close_db, commit, fetchall, fetchone, init_db, tx
@@ -337,6 +338,28 @@ def alert_target(node_id: UUID, kind: str, key: str) -> str:
 
 
 ALERT_PAGE = 100
+
+
+@app.get("/api/v1/alert-settings")
+def get_alert_settings():
+    return {"groups": catalog()}
+
+
+@app.put("/api/v1/alert-settings")
+def put_alert_settings(payload: dict, request: Request):
+    require_admin(request)
+    try:
+        save_rules((payload or {}).get("rules"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"groups": catalog()}
+
+
+@app.delete("/api/v1/alert-settings")
+def delete_alert_settings(request: Request):
+    require_admin(request)
+    reset_rules()
+    return {"groups": catalog()}
 
 
 @app.get("/api/v1/environments/{env_id}/alerts")

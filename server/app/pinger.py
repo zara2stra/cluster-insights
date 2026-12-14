@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 
+from .alert_rules import enabled, number, refresh_rules
 from .alerts import signal_down, signal_up
 from .db import fetchall, tx
 
@@ -24,12 +25,14 @@ async def ping_loop(stop: asyncio.Event) -> None:
         except Exception:
             log.exception("ping round failed")
         try:
-            await asyncio.wait_for(stop.wait(), INTERVAL)
+            refresh_rules()
+            await asyncio.wait_for(stop.wait(), number("ping.down", "interval_seconds"))
         except asyncio.TimeoutError:
             pass
 
 
 def ping_round() -> None:
+    refresh_rules()
     rows = fetchall(
         """
         SELECT n.id, n.hostname, n.primary_ip, n.environment_id
@@ -56,6 +59,9 @@ def ping_round() -> None:
                     """,
                     (row["id"], ok, rtt),
                 )
+            if not enabled("ping.down"):
+                log.info("ping %s %s %s", row["hostname"], "ok" if ok else "down", rtt)
+                continue
             if ok:
                 signal_up(
                     conn,

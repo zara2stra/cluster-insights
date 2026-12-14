@@ -10,6 +10,7 @@ from uuid import UUID
 
 from psycopg.types.json import Json
 
+from .alert_rules import agent_schedule
 from .checks import apply_checks
 from .db import tx
 
@@ -72,7 +73,12 @@ def apply_payload(payload: dict) -> dict:
         len(parsed),
         rejected,
     )
-    return {"accepted": len(parsed), "rejected": rejected, "node_id": str(node_id)}
+    return {
+        "accepted": len(parsed),
+        "rejected": rejected,
+        "node_id": str(node_id),
+        "schedule": agent_schedule(),
+    }
 
 
 def host_was_removed(conn, payload: dict) -> bool:

@@ -8,46 +8,10 @@ from uuid import UUID
 
 from psycopg.types.json import Json
 
+from .alert_rules import ABOVE, INCREASE, enabled, number, refresh_rules
 from .alerts import signal_down, signal_up
 
 log = logging.getLogger("insights.checks")
-
-SMART_ERRORS = {
-    "Reallocated_Sector_Ct",
-    "Current_Pending_Sector",
-    "Offline_Uncorrectable",
-    "Reported_Uncorrect",
-    "UDMA_CRC_Error_Count",
-    "Command_Timeout",
-    "End-to-End_Error",
-    "Spin_Retry_Count",
-    "Reallocated_Event_Count",
-    "Uncorrectable_Error_Cnt",
-    "media_errors",
-    "error_log_entries",
-    "critical_warning",
-}
-# These mean the disk is already damaged. Any value above zero is an alert,
-# including the first report. CRC and command timeouts stay increase-only.
-# Total_Bad_Block_Count also includes factory defects, so it is not a fault.
-SMART_PRESENT = {
-    "Reallocated_Sector_Ct",
-    "Current_Pending_Sector",
-    "Offline_Uncorrectable",
-    "Reported_Uncorrect",
-    "End-to-End_Error",
-    "Spin_Retry_Count",
-    "Reallocated_Event_Count",
-    "Uncorrectable_Error_Cnt",
-    "media_errors",
-    "error_log_entries",
-    "critical_warning",
-    "Later_Bad_Block",
-    "Program_Fail_Count",
-    "Erase_Fail_Count",
-    "Bad_Cluster_Table_Count",
-    "SATA_PHY_Error_Count",
-}
 
 CRC_WORDS = ("crc", "fcs", "align", "symbol", "frame")
 DROP_WORDS = ("drop", "discard", "miss")
@@ -56,6 +20,7 @@ DROP_WORDS = ("drop", "discard", "miss")
 def apply_checks(conn, env_id: UUID, node_id: UUID, checks) -> None:
     if not isinstance(checks, dict):
         return
+    refresh_rules()
     smart = checks.get("smart")
     if isinstance(smart, list):
         for item in smart[:32]:
@@ -108,8 +73,11 @@ def save_smart(conn, env_id: UUID, node_id: UUID, item: dict) -> None:
     old = previous["counters"] if previous and isinstance(previous["counters"], dict) else {}
     for name, value in counters.items():
         key = "%s:%s" % (device, name)
-        if name in SMART_PRESENT:
-            if value > 0:
+        if name in ABOVE:
+            rule_id = ABOVE[name]
+            if not enabled(rule_id):
+                continue
+            if value > number(rule_id, "threshold"):
                 signal_down(
                     conn, env_id, node_id, "smart", key,
                     "%s %s" % (device, name),
@@ -121,7 +89,9 @@ def save_smart(conn, env_id: UUID, node_id: UUID, item: dict) -> None:
             continue
         if name == "Media_Wearout_Indicator":
             # This raw value is percent of life remaining. 100 is new.
-            if value <= 10:
+            if not enabled("smart.wear"):
+                continue
+            if value <= number("smart.wear", "remaining"):
                 signal_down(
                     conn, env_id, node_id, "smart", key,
                     "%s wear is at %s%%" % (device, value),
@@ -131,13 +101,13 @@ def save_smart(conn, env_id: UUID, node_id: UUID, item: dict) -> None:
             else:
                 signal_up(conn, node_id, "smart", key, "%s wear indicator is %s%%" % (device, value))
             continue
-        if not previous or name not in SMART_ERRORS:
+        if name not in INCREASE or not enabled(INCREASE[name]) or not previous:
             continue
         try:
             before = int(old.get(name) or 0)
         except (TypeError, ValueError):
             before = 0
-        if value > before:
+        if value > before and (value - before) >= number(INCREASE[name], "min_increase"):
             signal_down(
                 conn,
                 env_id,
@@ -168,6 +138,18 @@ def _save_nvme_log(conn, env_id: UUID, node_id: UUID, device: str, body: str, nv
     _alert_nvme_log(conn, env_id, node_id, device, nvme)
 
 
+_NVME_RULES = {
+    "warning": "nvme.warning",
+    "spare": "nvme.spare",
+    "used": "nvme.used",
+    "media": "nvme.media",
+    "errlog": "nvme.errlog",
+    "error_count": "nvme.error_count",
+    "endurance": "nvme.endurance",
+    "critical_temp": "nvme.critical_temp",
+}
+
+
 def nvme_faults(nvme: dict) -> list[tuple[str, int, str]]:
     """Conditions that mean this NVMe disk should be replaced or is already failing.
 
@@ -175,30 +157,34 @@ def nvme_faults(nvme: dict) -> list[tuple[str, int, str]]:
     own threshold. Wear, power loss, and warm-temperature time are not faults.
     """
     faults = []
+
+    def over(rule_id, value):
+        return isinstance(value, int) and enabled(rule_id) and value > number(rule_id, "threshold")
+
     warning = nvme.get("critical_warning")
-    if isinstance(warning, int) and warning > 0:
+    if over("nvme.warning", warning):
         faults.append(("warning", warning, "critical warning is %s" % warning))
     spare = nvme.get("available_spare")
     threshold = nvme.get("spare_threshold")
-    if isinstance(spare, int) and isinstance(threshold, int) and spare < threshold:
+    if enabled("nvme.spare") and isinstance(spare, int) and isinstance(threshold, int) and spare < threshold:
         faults.append(("spare", threshold - spare, "available spare is %s%%, threshold %s%%" % (spare, threshold)))
     used = nvme.get("percentage_used")
-    if isinstance(used, int) and used > 90:
+    if over("nvme.used", used):
         faults.append(("used", used, "percentage used is %s%%" % used))
     media = nvme.get("media_errors")
-    if isinstance(media, int) and media > 0:
+    if over("nvme.media", media):
         faults.append(("media", media, "media errors are %s" % media))
     entries = nvme.get("error_log_entries")
-    if isinstance(entries, int) and entries > 0:
+    if over("nvme.errlog", entries):
         faults.append(("errlog", entries, "error log entries are %s" % entries))
     errors = nvme.get("error_count")
-    if isinstance(errors, int) and errors > 0:
+    if over("nvme.error_count", errors):
         faults.append(("error_count", errors, "nvme error-log count is %s" % errors))
     endurance = nvme.get("endurance_warning")
-    if isinstance(endurance, int) and endurance > 0:
+    if over("nvme.endurance", endurance):
         faults.append(("endurance", endurance, "endurance group critical warning is %s" % endurance))
     critical_temp = nvme.get("critical_temp_time")
-    if isinstance(critical_temp, int) and critical_temp > 0:
+    if over("nvme.critical_temp", critical_temp):
         faults.append(("critical_temp", critical_temp, "critical temperature time is %s" % critical_temp))
     return faults
 
@@ -233,7 +219,7 @@ def _alert_nvme_log(conn, env_id: UUID, node_id: UUID, device: str, nvme: dict) 
         ("endurance", "endurance_warning"),
         ("critical_temp", "critical_temp_time"),
     ):
-        if suffix in open_keys or nvme.get(field) is None:
+        if suffix in open_keys or nvme.get(field) is None or not enabled(_NVME_RULES[suffix]):
             continue
         if suffix == "spare" and nvme.get("spare_threshold") is None:
             continue
@@ -333,7 +319,7 @@ def save_ipmi(conn, env_id: UUID, node_id: UUID, events: list) -> None:
                 """,
                 [(node_id, *row) for row in fresh],
             )
-    if not baselined:
+    if not baselined or not enabled("ipmi.new"):
         return
     for key, record_id, when, message, raw in fresh:
         signal_down(
@@ -402,10 +388,10 @@ def notable(name: str, delta: int) -> bool:
     if ignored_nic_counter(text):
         return False
     if any(word in text for word in CRC_WORDS):
-        return delta > 0
+        return enabled("nic.crc") and delta >= number("nic.crc", "min_increase")
     if any(word in text for word in DROP_WORDS):
-        return delta >= 100
-    return delta > 0
+        return enabled("nic.drop") and delta >= number("nic.drop", "min_increase")
+    return enabled("nic.other") and delta >= number("nic.other", "min_increase")
 
 
 _BOND_HEADER = re.compile(r"^----\s+(\S+)\s+----\s*$")
@@ -1060,6 +1046,8 @@ def _alert_controller(conn, env_id, node_id, tool, previous, ctrl) -> None:
         status = str(vd.get("status") or "").strip()
         key = "vd:%s:%s" % (tool, vd.get("id") or vd.get("name") or "0")
         label = vd.get("name") or ("VD %s" % (vd.get("id") or "0"))
+        if not enabled("boot.vd"):
+            continue
         if status and status.lower() not in _VD_GOOD:
             signal_down(
                 conn, env_id, node_id, "boot", key,
@@ -1096,14 +1084,14 @@ def _alert_member(conn, env_id, node_id, tool, disk: dict, previous) -> None:
     name = disk.get("model") or ("disk %s" % disk_id)
     status = str(disk.get("smart_status") or "").strip()
     status_key = "smart:%s:%s" % (tool, disk_id)
-    if status and status.strip(" .").lower() not in _SMART_OK:
+    if enabled("boot.smart_status") and status and status.strip(" .").lower() not in _SMART_OK:
         signal_down(
             conn, env_id, node_id, "boot", status_key,
             "Boot disk %s SMART is %s" % (disk_id, status),
             "%s reports SMART status %s" % (name, status),
             1,
         )
-    elif status:
+    elif enabled("boot.smart_status") and status:
         signal_up(conn, node_id, "boot", status_key, "%s SMART status is %s" % (name, status))
     nvme = disk.get("nvme") if isinstance(disk.get("nvme"), dict) else None
     if nvme:
@@ -1118,9 +1106,9 @@ def _alert_member(conn, env_id, node_id, tool, disk: dict, previous) -> None:
         attr_id = str(attr.get("id") or "")
         raw = attr.get("raw")
         label = attr.get("name") or attr_id
-        if attr_id in _SATA_PRESENT and isinstance(raw, int):
+        if attr_id in _SATA_PRESENT and isinstance(raw, int) and enabled("boot.sata_present"):
             raw_key = "attr:%s:%s:%s" % (tool, disk_id, attr_id)
-            if raw > 0:
+            if raw > number("boot.sata_present", "threshold"):
                 signal_down(
                     conn, env_id, node_id, "boot", raw_key,
                     "Boot disk %s %s" % (disk_id, label),
@@ -1135,7 +1123,7 @@ def _alert_member(conn, env_id, node_id, tool, disk: dict, previous) -> None:
                 current = int(raw)
             except (TypeError, ValueError):
                 before = current = 0
-            if current > before:
+            if enabled("boot.sata_crc") and current > before and (current - before) >= number("boot.sata_crc", "min_increase"):
                 signal_down(
                     conn, env_id, node_id, "boot",
                     "attr:%s:%s:%s" % (tool, disk_id, attr_id),
@@ -1143,12 +1131,13 @@ def _alert_member(conn, env_id, node_id, tool, disk: dict, previous) -> None:
                     "%s went from %s to %s" % (label, before, current),
                     current,
                 )
-        if not _sata_health(attr_id, label):
+        if not enabled("boot.sata_health") or not _sata_health(attr_id, label):
             continue
         threshold = attr.get("threshold") or 0
         current_norm = attr.get("current")
         thresh_key = "thresh:%s:%s:%s" % (tool, disk_id, attr_id)
-        if threshold and current_norm is not None and current_norm <= threshold:
+        limit = int(threshold) + number("boot.sata_health", "margin")
+        if threshold and current_norm is not None and current_norm <= limit:
             signal_down(
                 conn, env_id, node_id, "boot", thresh_key,
                 "Boot disk %s %s reached its threshold" % (disk_id, label),
@@ -1203,7 +1192,7 @@ def _alert_nvme(conn, env_id, node_id, tool, disk_id, name, nvme: dict) -> None:
         ("endurance", "endurance_warning"),
         ("critical_temp", "critical_temp_time"),
     ):
-        if suffix in open_keys or nvme.get(field) is None:
+        if suffix in open_keys or nvme.get(field) is None or not enabled(_NVME_RULES[suffix]):
             continue
         if suffix == "spare" and nvme.get("spare_threshold") is None:
             continue
